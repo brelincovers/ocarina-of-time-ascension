@@ -2,14 +2,18 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 2.0 · build 14
+## Ascension 2.0 · build 15
 
 Temporal AA defaults on for new profiles. With MetalFX Spatial, frame generation
 off and sharpness below 100%, it reprojects the previous resolved scene using
 camera and depth before HUD composition. It rejects inconsistent depth and
 color, resets on gaps and falls back to Stabilized without usable camera or
-depth. Only the reconstruction samples jitter. Moving objects have no individual
-velocity vectors and can leave trails.
+depth. Only the reconstruction samples jitter. A Metal motion pass estimates backward
+vectors on 4×4 footprints from the current scene and previous linear history.
+Each edge pixel chooses between camera reprojection and nearby motion candidates
+using color, depth and match confidence. These are image-derived vectors, not
+per-mesh data. Fast movement, repeated textures and disocclusions can still
+cause trails. Choose Spatial to disable history.
 
 Three independent Graphics controls use private settings generated from the
 local game at packaging time. Outdoor profiles extend foliage distances,

@@ -31517,7 +31517,7 @@ static int fmt_int_or_ds(MTLPixelFormat f) {
 // channel squared keeping its sign, c * |c| (copy.metal fsq: an upscaler's square-rooted input into linear colour, up_mfx_encode)
 enum { COPY_T2T_SQUARE = 1 << 30 };
 typedef struct {
-    id<MTLTexture> depth, history[2];
+    id<MTLTexture> depth, history[2], motion;
     double vp[16];
     float params[20];
     uint64_t frame, stamp;
@@ -31526,6 +31526,41 @@ typedef struct {
     int ready;
 } asc_taa_state;
 static asc_taa_state taa;
+static int asc_motion_pass(asc_taa_state *state, id<MTLTexture> scene, id<MTLSamplerState> sampler,
+                           id<MTLFunction> vertex, id<MTLBuffer> buffer, size_t offset) {
+    static id<MTLRenderPipelineState> ps;
+    static id<MTL4ArgumentTable> table;
+    if (!ps || !table) {
+        NSError *err=nil;
+        MTLRenderPipelineDescriptor *pd=[MTLRenderPipelineDescriptor new];
+        pd.vertexFunction=vertex;
+        pd.fragmentFunction=[host_lib("copy",&err) newFunctionWithName:@"ascMotion"];
+        if (!pd.fragmentFunction) return 0;
+        pd.colorAttachments[0].pixelFormat=MTLPixelFormatRGBA16Float;
+        ps=dev_rps(pd,&err);
+        MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new];
+        ad.maxTextureBindCount=4; ad.maxSamplerStateBindCount=1; ad.maxBufferBindCount=1;
+        table=rec_table([g_dev newArgumentTableWithDescriptor:ad error:&err]);
+        if (!ps || !table) return 0;
+    }
+    MTL4RenderPassDescriptor *rp=[MTL4RenderPassDescriptor new];
+    rp.colorAttachments[0].texture=state->motion;
+    rp.colorAttachments[0].loadAction=MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+    id<MTLTexture> hist=state->params[16] ? state->history[state->slot^1] : scene;
+    [table setTexture:scene.gpuResourceID atIndex:0];
+    [table setTexture:hist.gpuResourceID atIndex:2];
+    [table setTexture:state->depth.gpuResourceID atIndex:3];
+    [table setSamplerState:sampler.gpuResourceID atIndex:0];
+    at_addr(table,buffer.gpuAddress+offset,0,"Ascension motion parameters",0);
+    id<MTL4RenderCommandEncoder> en=enc_r_begin(rp);
+    [en setArgumentTable:table atStages:MTLRenderStageFragment];
+    [en setRenderPipelineState:ps];
+    [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    enc_r_end(en);
+    return 1;
+}
+
 static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags, id<MTLTexture> smooth, float blend, id<MTLTexture> previous, int aa, asc_taa_state *state) {
     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff, fq, fd, fds, fsup, ft; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
     if (failed || sr->width <= 0 || sr->height <= 0 || dr->width <= 0 || dr->height <= 0) return 0;
@@ -31540,7 +31575,7 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
         MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; dss = [g_dev newDepthStencilStateWithDescriptor:dd];
         MTLStencilDescriptor *sd_ = [MTLStencilDescriptor new]; sd_.stencilCompareFunction = MTLCompareFunctionAlways; sd_.depthStencilPassOperation = MTLStencilOperationReplace;   // Replace writes the [[stencil]] output
         dd.frontFaceStencil = dd.backFaceStencil = sd_; dss_s = [g_dev newDepthStencilStateWithDescriptor:dd];
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 4; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 5; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
         for (int i = 0; i < 2; i++) { MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = i ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
             sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; sd.supportArgumentBuffers = YES; samp[i] = [g_dev newSamplerStateWithDescriptor:sd]; }
         if (!vf || !ff || !fq || !fd || !fds || !dss || !dss_s || !at || !samp[0] || !samp[1]) { failed = 1; MLOG("[RED] cannot create the pipelines for format-converting / scaling texture copies: %s", e.localizedDescription.UTF8String); return 0; }
@@ -31584,6 +31619,10 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         if (state) {
             memcpy(p+12, state->params, sizeof state->params);
+            if (!asc_motion_pass(state,sv,samp[1],vf,pb,po)) {
+                defer_obj_unref(sv);
+                return 0;
+            }
             rp.colorAttachments[1].texture = state->history[state->slot];
             rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
             rp.colorAttachments[1].storeAction = MTLStoreActionStore;
@@ -31600,7 +31639,10 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
             [at setTexture:smooth.gpuResourceID atIndex:1];
             id<MTLTexture> hist = state && state->params[16] ? state->history[state->slot ^ 1] : (previous ?: smooth);
             [at setTexture:hist.gpuResourceID atIndex:2];
-            if (state) [at setTexture:state->depth.gpuResourceID atIndex:3];
+            if (state) {
+                [at setTexture:state->depth.gpuResourceID atIndex:3];
+                [at setTexture:state->motion.gpuResourceID atIndex:4];
+            }
         }
         [at setTexture:sv.gpuResourceID atIndex:0]; if (stv) [at setTexture:stv.gpuResourceID atIndex:1]; [at setSamplerState:samp[!!linear && !depth].gpuResourceID atIndex:0]; at_addr(at, pb.gpuAddress + po, 0, "texture copy draw table slot", 0);
         [en setViewport:(MTLViewport){dr->xoffset, dr->yoffset, dr->width, dr->height, 0, 1}];
@@ -35458,14 +35500,16 @@ static int asc_prepare(NSUInteger cw, NSUInteger ch, NSUInteger w, NSUInteger h,
     double vp[16], inv[16], m[16];
     for (int i=0;i<16;i++) vp[i]=FG.cam[i+12];
     if (!fg_inv4(vp,inv)) return 0;
-    if (!taa.history[1] || taa.history[0].width!=w || taa.history[0].height!=h) {
+    if (!taa.motion || !taa.history[0] || !taa.history[1] || taa.history[0].width!=w || taa.history[0].height!=h) {
         taa.ready=0;
         for (int i=0;i<2;i++) {
             if (taa.history[i]) defer_obj_release(taa.history[i]);
             taa.history[i]=fg_tex(MTLPixelFormatRGBA16Float,w,h,MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead,@"Ascension scene history");
         }
+        if (taa.motion) defer_obj_release(taa.motion);
+        taa.motion=fg_tex(MTLPixelFormatRGBA16Float,(w+3)/4,(h+3)/4,MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead,@"Ascension motion and confidence");
         res_commit();
-        if (!taa.history[0] || !taa.history[1]) return 0;
+        if (!taa.motion || !taa.history[0] || !taa.history[1]) return 0;
     }
     int ok=taa.ready && taa.cw==cw && taa.ch==ch && (uint64_t)f==taa.frame+1 && stamp-taa.stamp<100000000ull;
     fg_mul4(taa.vp,inv,m);

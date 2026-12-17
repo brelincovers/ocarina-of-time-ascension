@@ -549,7 +549,7 @@ struct LauncherView: View {
                     if m.values["DM_UPSCALER"] != "metalfx" || m.values["DM_FRAMEGEN"] == "1" || Double(m.values["DM_UPSCALER_SHARPNESS"] ?? "1") == 1 {
                         Text("Edge smoothing needs MetalFX Spatial, sharpness below 100% and frame generation off.").foregroundStyle(.secondary)
                     } else {
-                        Text("Temporal AA uses camera and depth data when available and falls back to Stabilized. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
+                        Text("Temporal AA tracks moving edges with motion vectors and depth. It falls back to Stabilized when camera or depth data is missing. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
                     }
                 }
             }

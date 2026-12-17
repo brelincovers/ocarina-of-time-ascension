@@ -76,9 +76,59 @@ fragment DS fsds(V in [[stage_in]], depth2d<float> t [[texture(0)]], texture2d<u
 // The history's alpha stores log depth so far-field depth survives FP16.
 struct AscResolved { float4 color [[color(0)]]; float4 next [[color(1)]]; };
 static inline float ascDepth(float z) { return -log2(max(1.0f-z,1e-7f)); }
+// Estimate backward object motion on 4x4 footprints. The camera provides a
+// continuous prior, not a constraint on the direction of an object's motion.
+static inline float3 ascTone(float3 v) {
+    v=max(v,0.f);
+    return v/(.12f+dot(v,float3(.2126f,.7152f,.0722f)));
+}
+static inline float ascDiff(float3 a,float3 b) {
+    return dot(abs(a-b),float3(.27f,.55f,.18f));
+}
+fragment float4 ascMotion(V in [[stage_in]], texture2d<float> scene [[texture(0)]],
+        texture2d<float> history [[texture(2)]], depth2d<float> depth [[texture(3)]],
+        sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
+    if (p[7].x<=0) return 0;
+    float2 px=p[2].zw, uv=min((floor(in.p.xy)*4+2)*px,1-.5f*px);
+    float z=depth.read(uint2(uv*float2(depth.get_width(),depth.get_height())));
+    float4 clip=float4x4(p[3],p[4],p[5],p[6])*float4(uv*float2(2,-2)+float2(-1,1),z*2-1,1);
+    if (z>=1 || clip.w<=1e-6f) return 0;
+    float3 ndc=clip.xyz/clip.w;
+    float2 cam=(ndc.xy*float2(.5f,-.5f)+.5f-uv)/px;
+    if (abs(ndc.z)>1 || length(cam)>96) return 0;
+    float target=ascDepth(ndc.z*.5f+.5f);
+    const float2 offsets[5]={{0,0},{-1.5f,-1.5f},{1.5f,-1.5f},{-1.5f,1.5f},{1.5f,1.5f}};
+    float3 patch[5];
+    for (int i=0;i<5;i++) patch[i]=ascTone(scene.sample(s,uv+offsets[i]*px,level(0)).rgb);
+    float best=100, initial=100;
+    float2 motion=cam;
+    // Skip refinement on stable tiles. A zero seed covers stationary objects
+    // under a moving camera. Search large to small, then refine to half pixels.
+    for (int pass=0;pass<7;pass++) {
+        float2 origin=motion;
+        float step=16.f/float(1<<max(0,pass-1));
+        for (int j=0;j<(pass==0?2:4);j++) {
+            float2 dir=j<2 ? float2(j==0?-1:1,0) : float2(0,j==2?-1:1);
+            float2 v=pass==0 ? (j==0?cam:float2(0)) : origin+dir*step;
+            float2 q=uv+v*px;
+            if (any(q<px*.5f)||any(q>1-px*.5f)) continue;
+            float4 h=history.sample(s,q,level(0));
+            float cost=ascDiff(patch[0],ascTone(h.rgb))*.4f + min(.36f,abs(h.a-target)*1.5f);
+            for (int k=1;k<5;k++)
+                cost+=.15f*ascDiff(patch[k],ascTone(history.sample(s,q+offsets[k]*px,level(0)).rgb));
+            cost+=.00045f*length(v-cam);
+            if (!pass && !j) initial=cost;
+            if (cost<best) { best=cost; motion=v; }
+            if (best<.015f) break;
+        }
+        if (best<.015f) break;
+    }
+    float confidence=smoothstep(.015f,.085f,initial-best)*(1-smoothstep(.04f,.20f,best));
+    return float4(motion,confidence,ascDepth(z));
+}
 fragment AscResolved ascTemporal(V in [[stage_in]], texture2d<float> scene [[texture(0)]],
         texture2d<float> source [[texture(1)]], texture2d<float> history [[texture(2)]],
-        depth2d<float> depth [[texture(3)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
+        depth2d<float> depth [[texture(3)]], texture2d<float> vectors [[texture(4)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
     float2 uv = (in.p.xy-p[1].xy)*p[2].zw;
     float2 px = p[2].zw;
     float4 center = scene.sample(s,uv,level(0));
@@ -102,11 +152,36 @@ fragment AscResolved ascTemporal(V in [[stage_in]], texture2d<float> scene [[tex
     if (p[7].x > 0 && z < 1 && clip.w > 1e-6f) {
         float3 ndc = clip.xyz/clip.w;
         float2 prev = ndc.xy*float2(.5f,-.5f)+.5f;
+        // Resolve dense backward motion per pixel. Re-score nearby candidates
+        // at silhouettes rather than interpolating across unrelated surfaces.
+        float2 camera=prev;
+        float weight=1;
+        if (edge>0 && abs(ndc.z)<=1 && all(prev>=0) && all(prev<=1)) {
+            float expected=ascDepth(ndc.z*.5f+.5f);
+            float3 ref=ascTone(result.rgb);
+            float4 hc=history.sample(s,camera,level(0));
+            float cost=ascDiff(ref,ascTone(hc.rgb))+min(.4f,abs(hc.a-expected)*2);
+            if (cost>.025f) {
+                int2 cell=int2(in.p.xy)/4;
+                int2 dir=(int2(in.p.xy)%4)/2*2-1;
+                int2 limit=int2(vectors.get_width(),vectors.get_height())-1;
+                for (int k=0;k<3;k++) {
+                    int2 at=cell+(k==0?int2(0):k==1?int2(dir.x,0):int2(0,dir.y));
+                    float4 v=vectors.read(uint2(clamp(at,int2(0),limit)));
+                    if (v.z<.1f || abs(v.w-ascDepth(z))>.09f) continue;
+                    float2 q=uv+v.xy*px;
+                    if (any(q<px*.5f) || any(q>1-px*.5f)) continue;
+                    float4 cand=history.sample(s,q,level(0));
+                    float err=ascDiff(ref,ascTone(cand.rgb))+min(.4f,abs(cand.a-expected)*2)+.012f+.035f*(1-v.z);
+                    if (err<cost) { cost=err; prev=q; weight=v.z; }
+                }
+            }
+        }
         float motion = length((prev-uv)/px);
         if (all(prev>=px*.5f) && all(prev<=1-px*.5f) && abs(ndc.z)<=1 && motion<96) {
             float4 h = history.sample(s,prev,level(0));
             float dz = abs(h.a-ascDepth(ndc.z*.5f+.5f));
-            float trust = 1-smoothstep(.018f,.09f,dz);
+            float trust = weight*(1-smoothstep(.018f,.09f,dz));
             float3 delta = abs(result.rgb-h.rgb);
             float norm = max(.025f,dot(max(result.rgb,h.rgb),luma));
             trust *= 1-smoothstep(.18f,.70f,max(delta.x,max(delta.y,delta.z))/norm);
