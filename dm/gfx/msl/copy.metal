@@ -71,3 +71,51 @@ fragment D fsd(V in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[s
 struct DS { float d [[depth(any)]]; uint s [[stencil]]; };
 fragment DS fsds(V in [[stage_in]], depth2d<float> t [[texture(0)]], texture2d<uint> ts [[texture(1)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; DS o; o.d = t.read(uint2(st)); o.s = ts.read(uint2(st)).r; return o; }
+
+// Resolve the scene and its next history together, before HUD composition.
+// The history's alpha stores log depth so far-field depth survives FP16.
+struct AscResolved { float4 color [[color(0)]]; float4 next [[color(1)]]; };
+static inline float ascDepth(float z) { return -log2(max(1.0f-z,1e-7f)); }
+fragment AscResolved ascTemporal(V in [[stage_in]], texture2d<float> scene [[texture(0)]],
+        texture2d<float> source [[texture(1)]], texture2d<float> history [[texture(2)]],
+        depth2d<float> depth [[texture(3)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
+    float2 uv = (in.p.xy-p[1].xy)*p[2].zw;
+    float2 px = p[2].zw;
+    float4 center = scene.sample(s,uv,level(0));
+    float3 a = scene.sample(s,uv+float2(px.x,0),level(0)).rgb;
+    float3 b = scene.sample(s,uv-float2(px.x,0),level(0)).rgb;
+    float3 c = scene.sample(s,uv+float2(0,px.y),level(0)).rgb;
+    float3 d = scene.sample(s,uv-float2(0,px.y),level(0)).rgb;
+    float3 lo = min(min(a,b),min(c,d)), hi = max(max(a,b),max(c,d));
+    float3 mean = (a+b+c+d)*0.25f;
+    float3 luma = float3(.2126f,.7152f,.0722f);
+    float contrast = dot(max(hi,center.rgb)-min(lo,center.rgb),luma);
+    float outlier = saturate(abs(dot(center.rgb-mean,luma))/max(contrast,0.002f));
+    float4 base = source.sample(s,uv,level(0));
+    float4 result = mix(center,base,p[2].x);
+    float edge = smoothstep(.04f,.25f,contrast/max(dot(mean,luma),.02f));
+    result.rgb = mix(result.rgb,mean,edge*outlier*outlier*.32f);
+    // Jitter only the reconstruction footprint. Game projections and UI
+    // coordinates stay unchanged, including the tall-display patch.
+    float z = depth.read(uint2(uv*float2(depth.get_width(),depth.get_height())));
+    float4 clip = float4x4(p[3],p[4],p[5],p[6]) * float4(uv*float2(2,-2)+float2(-1,1),z*2-1,1);
+    if (p[7].x > 0 && z < 1 && clip.w > 1e-6f) {
+        float3 ndc = clip.xyz/clip.w;
+        float2 prev = ndc.xy*float2(.5f,-.5f)+.5f;
+        float motion = length((prev-uv)/px);
+        if (all(prev>=px*.5f) && all(prev<=1-px*.5f) && abs(ndc.z)<=1 && motion<96) {
+            float4 h = history.sample(s,prev,level(0));
+            float dz = abs(h.a-ascDepth(ndc.z*.5f+.5f));
+            float trust = 1-smoothstep(.018f,.09f,dz);
+            float3 delta = abs(result.rgb-h.rgb);
+            float norm = max(.025f,dot(max(result.rgb,h.rgb),luma));
+            trust *= 1-smoothstep(.18f,.70f,max(delta.x,max(delta.y,delta.z))/norm);
+            trust *= 1-smoothstep(12.f,96.f,motion);
+            float3 clamped = clamp(h.rgb,min(lo,result.rgb),max(hi,result.rgb));
+            float3 tap = scene.sample(s,uv+p[7].yz*px,level(0)).rgb;
+            float3 current = mix(result.rgb,tap,.18f*trust*edge);
+            result.rgb = mix(current,clamped,.68f*trust*edge);
+        }
+    }
+    return {result,float4(result.rgb,ascDepth(z))};
+}

@@ -22,7 +22,19 @@ private enum TVProfile {
     static func applyFilters() {
         guard info("DMAscensionProfile") == "ascension" else { return }
         let prefs = UserDefaults.standard
-        setenv("DM_ASC_AA", prefs.string(forKey: "AscensionEdges20") ?? "stable", 0)
+        setenv("DM_ASC_AA", prefs.string(forKey: "AscensionEdges20") ?? "temporal", 0)
+        if let root = Bundle.main.resourceURL?.appendingPathComponent("AscensionScene") {
+            func enabled(_ key: String) -> Bool { prefs.object(forKey: key) as? Bool ?? true }
+            let mask = (enabled("AscensionShadows14") ? 1 : 0) + (enabled("AscensionWater14") ? 2 : 0)
+            var paths = getenv("DM_ROMFS_OVERLAY").map { String(cString: $0).split(separator: ":").map(String.init) } ?? []
+            var groups = enabled("AscensionFoliage14") ? ["foliage"] : []
+            if mask != 0 { groups.append("scene" + String(mask)) }
+            for group in groups {
+                let path = root.appendingPathComponent(group).path
+                if FileManager.default.fileExists(atPath: path), !paths.contains(path) { paths.append(path) }
+            }
+            if !paths.isEmpty { setenv("DM_ROMFS_OVERLAY", paths.joined(separator: ":"), 1) }
+        }
         setenv("DM_ASC_HDR_ROLL", prefs.string(forKey: "AscensionHighlights20") ?? "natural", 0)
     }
     static func settings(builtIn: Bool, hz: Int, preset: String = quality) -> [String:String] {
@@ -335,7 +347,10 @@ struct LauncherView: View {
         (Bundle.main.object(forInfoDictionaryKey: "DMSaveSyncChoice") as? Bool) == true }
 
     @AppStorage("AscensionQuality20") private var sceneQuality = "balanced"
-    @AppStorage("AscensionEdges20") private var edges = "stable"
+    @AppStorage("AscensionEdges20") private var edges = "temporal"
+    @AppStorage("AscensionFoliage14") private var foliage = true
+    @AppStorage("AscensionShadows14") private var shadows = true
+    @AppStorage("AscensionWater14") private var water = true
     @AppStorage("AscensionHighlights20") private var highlights = "natural"
     @AppStorage("AscensionAutomaticDisplay161") private var automaticDisplay = true
 
@@ -522,15 +537,19 @@ struct LauncherView: View {
                         }
                         Text("Balanced targets 30 FPS on TV and 40 FPS on ProMotion. Higher scales can reduce frame rate.").foregroundStyle(.secondary)
                     }
+                    Toggle("Extended vegetation distance", isOn: $foliage)
+                    Toggle("Higher resolution shadows", isOn: $shadows)
+                    Toggle("Enhanced water reflections", isOn: $water)
                     Picker("Edge smoothing", selection: $edges) {
                         Text("Off").tag("off")
                         Text("Spatial").tag("spatial")
                         Text("Stabilized").tag("stable")
+                        Text("Temporal AA").tag("temporal")
                     }
                     if m.values["DM_UPSCALER"] != "metalfx" || m.values["DM_FRAMEGEN"] == "1" || Double(m.values["DM_UPSCALER_SHARPNESS"] ?? "1") == 1 {
                         Text("Edge smoothing needs MetalFX Spatial, sharpness below 100% and frame generation off.").foregroundStyle(.secondary)
                     } else {
-                        Text("Stabilized compares nearby detail with the previous frame before the HUD is drawn. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
+                        Text("Temporal AA uses camera and depth data when available and falls back to Stabilized. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
                     }
                 }
             }

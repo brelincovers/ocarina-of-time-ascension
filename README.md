@@ -2,7 +2,20 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 2.0 · build 13
+## Ascension 2.0 · build 14
+
+Temporal AA defaults on for new profiles. With MetalFX Spatial, frame generation
+off and sharpness below 100%, it reprojects the previous resolved scene using
+camera and depth before HUD composition. It rejects inconsistent depth and
+color, resets on gaps and falls back to Stabilized without usable camera or
+depth. Only the reconstruction samples jitter. Moving objects have no individual
+velocity vectors and can leave trails.
+
+Three independent Graphics controls use private settings generated from the
+local game at packaging time. Outdoor profiles extend foliage distances,
+main shadow maps request 1536 per side, and the water option requests
+reflections, full updates and a 256 cube map limit. Scene support varies.
+The original game image stays intact.
 
 Graphics → Stabilized uses a single previous linear input before HUD composition.
 It limits history to consecutive frames of matching size and rejects large color

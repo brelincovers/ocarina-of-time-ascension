@@ -329,11 +329,29 @@ int main(int argc, char **argv) { @autoreleasepool {
             CHECK(g_up_mfx_straight[1] == s_out, "stabilized mode resolves before the HUD");
             // Two adjacent frames, a gap, then a fresh pair. A constant
             // field must survive both history rotation and invalidation.
+            id<MTLTexture> dep = nil;
+            if (getenv("DM_ASC_TEST_TEMPORAL")) {
+                dep=fg_tex(MTLPixelFormatDepth32Float,960,540,MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget,@"test depth");
+                CHECK(dep != nil, "test depth allocated");
+                res_commit();
+            }
             for (int f = 1; f <= 5; ++f) {
                 if (f == 3) continue;
                 mtl_set_frame(f);
                 mtl_sub_begin();
+                if (dep) {
+                    MTL4RenderPassDescriptor *rp=[MTL4RenderPassDescriptor new];
+                    rp.depthAttachment.texture=dep;
+                    rp.depthAttachment.loadAction=MTLLoadActionClear;
+                    rp.depthAttachment.clearDepth=.5;
+                    rp.depthAttachment.storeAction=MTLStoreActionStore;
+                    enc_r_end(enc_r_begin(rp));
+                    FG.cam_frame=f; FG.depth_seen[0]=dep; FG.depth_frame[0]=f;
+                    for (int j=0;j<16;j++) FG.cam[12+j]=(j%5==0);
+                    taa.stamp=now_ns();
+                }
                 CHECK(up_mfx_encode(named), "scene submitted");
+                if (dep) CHECK(taa.ready && taa.params[16]==(f==2 || f==5), "camera history resets across frame gaps");
                 CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "history submission completes");
                 CHECK(matches(written, squared, MTLRegionMake2D(0, 0, 1920, 1080), black), "history preserves constant scene");
             }

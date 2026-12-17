@@ -41,6 +41,7 @@ static void fg_finish(uint64_t id, dm_fg_outcome outcome) {
     if (dm_fg_finish_once(&g_fg_attempts[id % 128], id, outcome)) atomic_fetch_add(&g_fg_outcomes[outcome], 1);
 }
 uint64_t mtl_generated_frame_count(void) { return atomic_load(&g_fg_presented); }
+static _Atomic int g_asc_temporal;
 static _Atomic int g_asc_fg_mode = -1;   // -1 unread, 0 off, 1 on
 const char *mtl_framegen_status(void) {
     if (atomic_load(&g_asc_fg_mode) < 0) return "Awaiting renderer";
@@ -113,11 +114,13 @@ static int asc_fg_on(void) {
                 "pause while late %d, view %d, flip %d, stages up to %d", g_fg_pause, g_fg_view, g_fg_flip, g_fg_upto);
     else if (g_fg_seen) MLOG("frame generation %s: the shown-frame statistics are still logged, for comparison",
                               e && atoi(e) > 0 ? "requested On but inactive" : "off (DM_FRAMEGEN=0)");
+    const char *aa = getenv("DM_ASC_AA");
+    g_asc_temporal = !v && aa && !strcmp(aa,"temporal") && !strcmp(DM_GAME_ID,"0400486024DEC000");
     return g_asc_fg_mode = v;
 }
 // The camera block as the game binds it (encode_args_): the scene camera's binding has far plane 25000; the environment probe's (far 10000, one cube face a frame) is not taken
 static void fg_cam_note(const float *c) {
-    if (!asc_fg_on()) return;
+    if (!asc_fg_on() && !g_asc_temporal) return;
     if (!c) { FG.cam_frame=-1; return; } // the currently bound camera cannot be read safely
     if (isfinite(c[57]) && c[57]>0 && c[57]<=20000.0f) return; // a readable environment-probe camera is not the scene camera
     FG.cam_frame=-1; // a later malformed scene binding must not leave an earlier camera valid this frame
@@ -130,7 +133,7 @@ static void fg_cam_note(const float *c) {
 // Each render pass (td_note): the last few D32F depth attachments, newest first. The scene depth is the newest of them that holds the scene being upscaled
 // (fg_frame); with dynamic resolution the scene is narrower than a shadow map, so "the last large one" is not it
 static void fg_depth_note(MTL4RenderPassDescriptor *pd) {
-    if (!g_asc_fg_mode || !pd || !asc_fg_on()) return;
+    if (!pd || (!asc_fg_on() && !g_asc_temporal)) return;
     id<MTLTexture> d = pd.depthAttachment.texture;
     if (!d || d.pixelFormat != MTLPixelFormatDepth32Float || d.textureType != MTLTextureType2D) return;
     long frame=(long)atomic_load(&g_cur_frame);

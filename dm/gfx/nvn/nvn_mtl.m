@@ -24829,7 +24829,7 @@ static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const
     // read extent must fit the pool before the shader can use that allocation directly.
     if (!u || !u->addr || !u->size || (!mtl_gpu_addr(u->addr, u->size, &mb, &mo, &gpu)
         && !(ul < u->size && ul >= 4u * b->fixw && mtl_gpu_addr(u->addr, ul, &mb, &mo, &gpu)))) {
-        if (g_asc_fg_mode > 0 && nvn_stage == 0 && reg == 0 && u && u->size == 13568) fg_cam_note(NULL);
+        if ((g_asc_fg_mode > 0 || g_asc_temporal) && nvn_stage == 0 && reg == 0 && u && u->size == 13568) fg_cam_note(NULL);
         // A slot the game bound empty itself (size 0): every read is past the binding's size, which reads 0 on Maxwell as for a short binding (ub_padded), so the zero bank
         // is what it reads. Resident Evil 4 binds compute slot 1 so before every dispatch of 4e06df4bbdf9b7c9, whose cb1 reads it does not use. Noted once; a slot never bound and
         // an address in no pool stay red
@@ -24841,11 +24841,11 @@ static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const
                  (unsigned long long)atomic_load(&g_cur_frame), note); }
         *use = zero_bank(); return zero_bank_gpu(); }
     if (__builtin_expect(ub_bound(u->size) < 4u * b->fixw, 0)) {   // bound shorter than the shader reads it at fixed offsets: those reads give 0, as on Maxwell
-        if (g_asc_fg_mode > 0 && nvn_stage == 0 && reg == 0 && u->size == 13568) fg_cam_note(NULL);
+        if ((g_asc_fg_mode > 0 || g_asc_temporal) && nvn_stage == 0 && reg == 0 && u->size == 13568) fg_cam_note(NULL);
         void *rb; uint64_t ro, rg, live = u->size && mtl_gpu_addr(u->addr, ub_bound(u->size), &rb, &ro, &rg) && rb == mb ? ub_bound(u->size) : u->size;   // the pool may end before the rounded size
         id<MTLBuffer> pb; uint64_t pg = ub_padded(sh, nvn_stage, reg, u, live, 4u * b->fixw, (const uint8_t *)[(__bridge id<MTLBuffer>)mb contents] + mo, &pb); *use = pb; return pg; }
     *use = (__bridge id<MTLBuffer>)mb;
-    if (g_asc_fg_mode > 0 && nvn_stage == 0 && reg == 0 && u->size == 13568) {
+    if ((g_asc_fg_mode > 0 || g_asc_temporal) && nvn_stage == 0 && reg == 0 && u->size == 13568) {
         // Read the same ordered inline updates as the GPU, not stale guest memory.
         // This small shadow is copied synchronously (below ubp_get's 512-byte
         // worker threshold), cached per binding/update, and refuses unknown GPU writes.
@@ -31516,20 +31516,31 @@ static int fmt_int_or_ds(MTLPixelFormat f) {
 // flags: the copy's NVN_COPY_FLAGS_MIRROR_X_BIT / _Y_BIT, and the host's own COPY_T2T_SQUARE (no NVN copy flag: the guest's copies pass only the bits they check), which draws each colour
 // channel squared keeping its sign, c * |c| (copy.metal fsq: an upscaler's square-rooted input into linear colour, up_mfx_encode)
 enum { COPY_T2T_SQUARE = 1 << 30 };
-static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags, id<MTLTexture> smooth, float blend, id<MTLTexture> previous, int aa) {
-    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff, fq, fd, fds, fsup; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
+typedef struct {
+    id<MTLTexture> depth, history[2];
+    double vp[16];
+    float params[20];
+    uint64_t frame, stamp;
+    NSUInteger cw, ch;
+    unsigned slot;
+    int ready;
+} asc_taa_state;
+static asc_taa_state taa;
+static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags, id<MTLTexture> smooth, float blend, id<MTLTexture> previous, int aa, asc_taa_state *state) {
+    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff, fq, fd, fds, fsup, ft; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
     if (failed || sr->width <= 0 || sr->height <= 0 || dr->width <= 0 || dr->height <= 0) return 0;
     int depth = (s.pixelFormat == MTLPixelFormatDepth32Float || s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 || s.pixelFormat == MTLPixelFormatDepth16Unorm) && d.pixelFormat == s.pixelFormat, stencil = depth && d.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
     if (!depth && (fmt_int_or_ds(s.pixelFormat) || fmt_int_or_ds(d.pixelFormat))) return 0;
     if (mtl_fmt_block(d.pixelFormat) || !(d.usage & MTLTextureUsageRenderTarget) || s.sampleCount > 1 || d.sampleCount > 1) return 0;
     if (!pso) {
         NSError *e = nil; id<MTLLibrary> lib = host_lib("copy", &e);
+        ft = [lib newFunctionWithName:@"ascTemporal"];
         fsup = [lib newFunctionWithName:@"fsup"];
         vf = [lib newFunctionWithName:@"vs"]; ff = [lib newFunctionWithName:@"fs"]; fq = [lib newFunctionWithName:@"fsq"]; fd = [lib newFunctionWithName:@"fsd"]; fds = [lib newFunctionWithName:@"fsds"];
         MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; dss = [g_dev newDepthStencilStateWithDescriptor:dd];
         MTLStencilDescriptor *sd_ = [MTLStencilDescriptor new]; sd_.stencilCompareFunction = MTLCompareFunctionAlways; sd_.depthStencilPassOperation = MTLStencilOperationReplace;   // Replace writes the [[stencil]] output
         dd.frontFaceStencil = dd.backFaceStencil = sd_; dss_s = [g_dev newDepthStencilStateWithDescriptor:dd];
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 3; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 4; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
         for (int i = 0; i < 2; i++) { MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = i ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
             sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; sd.supportArgumentBuffers = YES; samp[i] = [g_dev newSamplerStateWithDescriptor:sd]; }
         if (!vf || !ff || !fq || !fd || !fds || !dss || !dss_s || !at || !samp[0] || !samp[1]) { failed = 1; MLOG("[RED] cannot create the pipelines for format-converting / scaling texture copies: %s", e.localizedDescription.UTF8String); return 0; }
@@ -31544,10 +31555,12 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
     int scopy = stv0 != nil;
     int square = (flags & COPY_T2T_SQUARE) && !depth;
     int mix = smooth && !depth && blend > 0 && fsup;
-    NSNumber *pk = @(((d.pixelFormat * 2 + scopy) * 2 + square) * 2 + mix);
+    if (state && (!mix || !ft)) return 0;
+    NSNumber *pk = @((((d.pixelFormat * 2 + scopy) * 2 + square) * 2 + mix) * 2 + (state != NULL));
     id<MTLRenderPipelineState> ps = pso[pk];
     if (!ps) {
-        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = vf; pd.fragmentFunction = depth ? (scopy ? fds : fd) : mix ? fsup : square ? fq : ff;
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = vf; if (state) pd.colorAttachments[1].pixelFormat = MTLPixelFormatRGBA16Float;
+        pd.fragmentFunction = state ? ft : depth ? (scopy ? fds : fd) : mix ? fsup : square ? fq : ff;
         if (depth) { pd.depthAttachmentPixelFormat = d.pixelFormat; if (stencil) pd.stencilAttachmentPixelFormat = d.pixelFormat; } else pd.colorAttachments[0].pixelFormat = d.pixelFormat;
         NSError *e = nil; ps = dev_rps(pd, &e);
         if (!ps) { RED_ONCE(83, "format-converting / scaling texture copy: cannot create the pipeline for destination format %lu: %s", (unsigned long)d.pixelFormat, e.localizedDescription.UTF8String); return 0; }
@@ -31559,7 +31572,7 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     for (int z = 0; z < nz; z++) {
         id<MTLTexture> sv = [root newTextureViewWithPixelFormat:s.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(rl, 1) slices:NSMakeRange(rs + sr->zoffset + z, 1) swizzle:s.swizzle];
-        id<MTLBuffer> pb; size_t po = arena_alloc(mix ? 48 : 32, &pb);   // parameters in the frame arena (resident already): a fresh 32-byte buffer per copy was a residency add, a commit and a release (Link's Awakening, about 11 a frame)
+        id<MTLBuffer> pb; size_t po = arena_alloc(state ? 128 : mix ? 48 : 32, &pb);   // parameters in the frame arena (resident already): a fresh 32-byte buffer per copy was a residency add, a commit and a release (Link's Awakening, about 11 a frame)
         if (!sv || !pb) { RED_ONCE(84, "format-converting / scaling texture copy: cannot create the source view / argument block"); return z > 0; }
         float *p = (float *)((uint8_t *)pb.contents + po); p[0] = sr->xoffset; p[1] = sr->yoffset; p[2] = (float)sr->width / dr->width; p[3] = (float)sr->height / dr->height;
         if (flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { p[0] += sr->width; p[2] = -p[2]; }   // mirrored: walk the source region from its far edge
@@ -31569,6 +31582,12 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
             // Only Ascension's linear scene resolve, before HUD composition.
             p[9] = previous ? -2.f : aa ? -1.f : 0.f; p[10] = 1.f / sr->width; p[11] = 1.f / sr->height; }
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+        if (state) {
+            memcpy(p+12, state->params, sizeof state->params);
+            rp.colorAttachments[1].texture = state->history[state->slot];
+            rp.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[1].storeAction = MTLStoreActionStore;
+        }
         MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
         int whole = !dr->xoffset && !dr->yoffset && (unsigned)dr->width == dw && (unsigned)dr->height == dh;   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)
         a.texture = d; a.level = dl; a.slice = ds + dr->zoffset + z; a.loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
@@ -31579,7 +31598,9 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
         [en setArgumentTable:at atStages:MTLRenderStageFragment];
         if (mix) {
             [at setTexture:smooth.gpuResourceID atIndex:1];
-            [at setTexture:(previous ?: smooth).gpuResourceID atIndex:2];
+            id<MTLTexture> hist = state && state->params[16] ? state->history[state->slot ^ 1] : (previous ?: smooth);
+            [at setTexture:hist.gpuResourceID atIndex:2];
+            if (state) [at setTexture:state->depth.gpuResourceID atIndex:3];
         }
         [at setTexture:sv.gpuResourceID atIndex:0]; if (stv) [at setTexture:stv.gpuResourceID atIndex:1]; [at setSamplerState:samp[!!linear && !depth].gpuResourceID atIndex:0]; at_addr(at, pb.gpuAddress + po, 0, "texture copy draw table slot", 0);
         [en setViewport:(MTLViewport){dr->xoffset, dr->yoffset, dr->width, dr->height, 0, 1}];
@@ -31593,7 +31614,7 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
     return 1;
 }
 static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int flags) {
-    return copy_t2t_mix(s, d, sl, ss, dl, ds, sr, dr, linear, flags, nil, 0, nil, 0);
+    return copy_t2t_mix(s, d, sl, ss, dl, ds, sr, dr, linear, flags, nil, 0, nil, 0, NULL);
 }
 
 // nvnCommandBufferDrawTexture: the source region of a texture (texels, through the handle's sampler) drawn into the destination region of each bound colour target (pixels in the window's
@@ -35423,6 +35444,43 @@ static int up_mfx_rect(const uint32_t v[4], NSUInteger w, NSUInteger h, NVNcopyR
 #define FG_PART 1
 #include "nvn_framegen.inc"
 #undef FG_PART
+// Retain only the previous resolved scene and the next write target.
+static int asc_prepare(NSUInteger cw, NSUInteger ch, NSUInteger w, NSUInteger h, uint64_t stamp) {
+    long f = (long)atomic_load(&g_cur_frame);
+    if (!g_asc_temporal || FG.cam_frame != f || w*h > 4096ul*2160) return 0;
+    id<MTLTexture> depth = nil;
+    for (int i=0; i<4; i++) {
+        id<MTLTexture> d = FG.depth_seen[i];
+        if (d && FG.depth_frame[i]==f && d.width==cw && d.height==ch && d.sampleCount==1 &&
+            (!d.usage || (d.usage & MTLTextureUsageShaderRead)) && d.storageMode!=MTLStorageModeMemoryless) { depth=d; break; }
+    }
+    if (!depth) return 0;
+    double vp[16], inv[16], m[16];
+    for (int i=0;i<16;i++) vp[i]=FG.cam[i+12];
+    if (!fg_inv4(vp,inv)) return 0;
+    if (!taa.history[1] || taa.history[0].width!=w || taa.history[0].height!=h) {
+        taa.ready=0;
+        for (int i=0;i<2;i++) {
+            if (taa.history[i]) defer_obj_release(taa.history[i]);
+            taa.history[i]=fg_tex(MTLPixelFormatRGBA16Float,w,h,MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead,@"Ascension scene history");
+        }
+        res_commit();
+        if (!taa.history[0] || !taa.history[1]) return 0;
+    }
+    int ok=taa.ready && taa.cw==cw && taa.ch==ch && (uint64_t)f==taa.frame+1 && stamp-taa.stamp<100000000ull;
+    fg_mul4(taa.vp,inv,m);
+    for (int r=0;r<4;r++) for (int c=0;c<4;c++) {
+        float a=(float)m[r*4+c];
+        if (!isfinite(a)) ok=0;
+        taa.params[c*4+r]=isfinite(a) ? a : 0;
+    }
+    taa.params[16]=ok;
+    taa.params[17]=(f&1) ? .25f : -.25f;
+    taa.params[18]=(f&2) ? .25f : -.25f;
+    memcpy(taa.vp,vp,sizeof vp);
+    taa.cw=cw; taa.ch=ch; taa.frame=f; taa.stamp=stamp; taa.depth=depth;
+    return 1;
+}
 static int up_mfx_encode(NvShader *cs) {
     int ti = -1, oi = -1;
     if (!up_mfx_1tex_1img(cs, &ti, &oi)) return 0;
@@ -35499,16 +35557,25 @@ static int up_mfx_encode(NvShader *cs) {
     static int modeAA = -1;
     if (modeAA < 0) {
         const char *a = getenv("DM_ASC_AA");
-        modeAA = a && !strcmp(a,"stable") ? 2 : a && !strcmp(a,"off") ? 0 : 1;
+        modeAA = a && !strcmp(a,"temporal") ? 3 : a && !strcmp(a,"stable") ? 2 : a && !strcmp(a,"off") ? 0 : 1;
     }
     int aa = root && blend > 0 && !strcmp(DM_GAME_ID, "0400486024DEC000") && !asc_fg_on() ? modeAA : 0;
     uint64_t stamp = now_ns();
-    int track = aa == 2 && !sin && color == e->in && cw * ch <= 4096ul * 2160;
+    int temporal = aa==3 && !sout && !orr.xoffset && !orr.yoffset && orr.width==out.width && orr.height==out.height
+        && asc_prepare(cw,ch,out.width,out.height,stamp);
+    if (!temporal) taa.ready=0;
+    int track = aa >= 2 && !temporal && !sin && color == e->in && cw * ch <= 4096ul * 2160;
     int compatible = track && prior && prior.width == cw && prior.height == ch && prior.pixelFormat == color.pixelFormat
         && priorW == orr.width && priorH == orr.height;
     uint64_t frameID = atomic_load(&g_cur_frame);
     int valid = compatible && frameID == priorFrame + 1 && priorIndex == g_up_mfx_n && stamp - priorTime < 100000000ull;
-    if (!sout && !copy_t2t_mix(drawn, out, 0, 0, 0, 0, &at0o, &orr, blend > 0, 0, color, blend, valid ? prior : nil, aa)) {
+    int resolved = temporal && copy_t2t_mix(drawn,out,0,0,0,0,&at0o,&orr,1,0,color,blend,nil,aa,&taa);
+    if (temporal) {
+        taa.depth=nil;
+        taa.ready=resolved;
+        if (resolved) taa.slot^=1;
+    }
+    if (!sout && !resolved && !copy_t2t_mix(drawn, out, 0, 0, 0, 0, &at0o, &orr, blend > 0, 0, color, blend, valid ? prior : nil, aa, NULL)) {
         priorTime = 0;
         args_dirty_all(); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
     }
