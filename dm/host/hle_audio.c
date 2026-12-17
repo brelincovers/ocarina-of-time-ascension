@@ -308,6 +308,7 @@ static int au_builtin_speakers(AudioDeviceID device) {
     return !AudioObjectGetPropertyData(device, &address, 0, NULL, &size, &transport) &&
         transport == kAudioDeviceTransportTypeBuiltIn;
 }
+extern int dm_headphone_motion_available(void);
 static int au_verified_head_tracking_device(AudioDeviceID device) {
     if (device == kAudioObjectUnknown) return 0;
     AudioObjectPropertyAddress address = {kAudioDevicePropertyTransportType,
@@ -327,7 +328,7 @@ static int au_verified_head_tracking_device(AudioDeviceID device) {
         sscanf(uid, "%x %x %c", &product, &vendor, &trailing) == 2 &&
         vendor == 0x004c && (product == 0x2019 || product == 0x2027); // AirPods 4 and AirPods Pro 3
     CFRelease(model);
-    return matched;
+    return matched || dm_headphone_motion_available();
 }
 
 // A six-channel device does not necessarily use the game's speaker order.
@@ -463,6 +464,17 @@ static dm_audio_mode au_route_mode(AudioUnit au, int channels) {
         au_verified_head_tracking_device(au_current_device(au)))
         return DM_AUDIO_MODE_HEAD_TRACKED;
     return requested;
+}
+int dm_apply_head_pose(int manual, float yaw, float pitch, float roll) {
+    int applied = 0;
+    pthread_mutex_lock(&g_aos_lock);
+    for (int i = 0; i < AOMAX; ++i) {
+        aout *a = g_aos[i];
+        if (!a || !a->au || !a->apple_spatial || a->mode_configured != DM_AUDIO_MODE_HEAD_TRACKED) continue;
+        applied |= dm_apple_pose(a->apple_spatial, manual, yaw, pitch, roll);
+    }
+    pthread_mutex_unlock(&g_aos_lock);
+    return applied;
 }
 static unsigned au_route_channels(const aout *a, AudioUnit au, dm_audio_mode desired, int *binaural) {
     *binaural = 0;

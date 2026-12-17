@@ -12,6 +12,7 @@
 // DM_PAD_MERGE=1 merges every controller into player 1 instead, DM_KBD_PLAYER=own makes the keyboard player 1 on its own, with the controllers from player 2 on,
 // DM_KBD_PLAYER=separate lets all keyboards share one player slot claimed on first mapped key press, and DM_KBD_PLAYER=each gives each physical keyboard a player of its own (kbd_hid_mac.h).
 #import <Cocoa/Cocoa.h>
+#import <CoreMotion/CoreMotion.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -1958,7 +1959,7 @@ static NSString *dmAudioEffectiveMode(dm_audio_snapshot s) {
     if (s.effective_channels == 6) return @"Discrete 5.1 PCM";
     if (s.apple_spatial_active) {
         if (s.apple_speaker_renderer) return @"Built-in Speakers — Fixed";
-        return s.head_tracking_configured ? @"Headphones — Head Tracked" : @"Headphones — Fixed";
+        return s.head_tracking_configured ? @"Headphones — Tracking configured" : @"Headphones — Fixed";
     }
     if (s.binaural_active) return @"Headphones — Fixed (Binaural)";
     return s.source_channels == 6 && s.effective_channels == 2 ?
@@ -2002,9 +2003,61 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
         [NSString stringWithFormat:@"%@ · PCM · %.1f kHz", channels, s.device_sample_rate / 1000.0] : channels;
 }
 
+extern int dm_apply_head_pose(int, float, float, float);
+static _Atomic int dm_motion_ready;
+int dm_headphone_motion_available(void) { return atomic_load(&dm_motion_ready); }
+
 @interface DmAudioMenuDelegate : NSObject <NSMenuDelegate>
+@property(nonatomic,strong) CMHeadphoneMotionManager *phones;
+@property(nonatomic,strong) CMAttitude *center;
+@property(nonatomic,strong) NSTimer *poseTimer;
+@property(nonatomic) double lastPose;
+@property(nonatomic) BOOL livePose;
+@property(nonatomic) BOOL moved;
 @end
 @implementation DmAudioMenuDelegate
+- (void)stopPose:(id)sender {
+    [_poseTimer invalidate]; _poseTimer = nil;
+    [_phones stopDeviceMotionUpdates];
+    _center = nil; _livePose = NO; _lastPose = 0; _moved = NO;
+    dm_apply_head_pose(0, 0, 0, 0);
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:@"DMDirectHeadPose"];
+}
+- (void)centerPose:(id)sender {
+    if (!_phones) _phones = [CMHeadphoneMotionManager new];
+    _center = nil; _moved = NO;
+    atomic_store(&dm_motion_ready, _phones.deviceMotionAvailable);
+    if (!_phones.deviceMotionAvailable) return;
+    if (!_phones.deviceMotionActive) [_phones startDeviceMotionUpdates];
+    if (_poseTimer) return;
+    _poseTimer = [NSTimer timerWithTimeInterval:1.0/60.0 target:self selector:@selector(samplePose:) userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:_poseTimer forMode:NSRunLoopCommonModes];
+}
+- (void)samplePose:(NSTimer *)timer {
+    CMDeviceMotion *sample = _phones.deviceMotion;
+    if (!sample || NSProcessInfo.processInfo.systemUptime - sample.timestamp > 0.5) {
+        if (_livePose) dm_apply_head_pose(0,0,0,0);
+        _livePose = NO; _center = nil; _moved = NO;
+        return;
+    }
+    if (_lastPose == sample.timestamp) return;
+    _lastPose = sample.timestamp;
+    if (!_center) _center = [sample.attitude copy];
+    CMAttitude *relative = [sample.attitude copy];
+    [relative multiplyByInverseOfAttitude:_center];
+    const double degrees = 180.0/M_PI;
+    BOOL applied = dm_apply_head_pose(1, relative.yaw*degrees, relative.pitch*degrees, relative.roll*degrees);
+    if (applied && !_livePose) [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"DMDirectHeadPose"];
+    _livePose = applied;
+    if (!applied) { _center = nil; _moved = NO; }
+    else if (fabs(relative.yaw) > 0.035 || fabs(relative.pitch) > 0.035) _moved = YES;
+}
+- (void)prepareMotion {
+    _phones = [CMHeadphoneMotionManager new];
+    atomic_store(&dm_motion_ready, _phones.deviceMotionAvailable);
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"DMDirectHeadPose"] &&
+        CMHeadphoneMotionManager.authorizationStatus == CMAuthorizationStatusAuthorized) [self centerPose:nil];
+}
 - (void)chooseMode:(NSMenuItem *)item {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     NSInteger selection = item.tag;
@@ -2020,6 +2073,7 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
         if (current <= DM_AUDIO_MODE_SURROUND)
             [defaults setInteger:current forKey:kDmSpeakerPrefKey];
     }
+    if (_poseTimer && selection != DM_AUDIO_MODE_HEAD_TRACKED && selection != DM_AUDIO_MODE_AUTO) [self stopPose:nil];
     dm_audio_mode_set((dm_audio_mode)selection);
     [defaults setInteger:selection forKey:kDmAudioPrefKey];
 }
@@ -2071,6 +2125,20 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
     output.view = container;
     [menu addItem:output];
     [menu addItemWithTitle:dmAudioEffectiveMode(s) action:nil keyEquivalent:@""].enabled = NO;
+    atomic_store(&dm_motion_ready, _phones.deviceMotionAvailable);
+    if (s.head_tracking_available && (automatic || s.preference == DM_AUDIO_MODE_HEAD_TRACKED)) {
+        NSString *state = _livePose ? (_moved ? @"Motion detected • calibrated" : @"Centered • turn your head") :
+            (_poseTimer ? @"Waiting for headphone motion" : @"Apple automatic tracking requested");
+        if (_poseTimer && CMHeadphoneMotionManager.authorizationStatus == CMAuthorizationStatusDenied)
+            state = @"Motion access denied • using Apple tracking";
+        [menu addItemWithTitle:state action:nil keyEquivalent:@""].enabled = NO;
+        NSMenuItem *cal = [menu addItemWithTitle:@"Center Head Tracking" action:@selector(centerPose:) keyEquivalent:@""];
+        cal.target = self; cal.enabled = _phones.deviceMotionAvailable && s.apple_spatial_active;
+        if (_poseTimer) {
+            NSMenuItem *reset = [menu addItemWithTitle:@"Use Apple Automatic Tracking" action:@selector(stopPose:) keyEquivalent:@""];
+            reset.target = self;
+        }
+    }
     [menu addItemWithTitle:[@"Game source: " stringByAppendingString:dmAudioSourceLabel(s)]
                     action:nil keyEquivalent:@""].enabled = NO;
 
@@ -3337,6 +3405,7 @@ void front_run(void (*guest)(void)) {
         if ([audioChoice isKindOfClass:[NSNumber class]])
             dm_audio_mode_set((dm_audio_mode)[(NSNumber *)audioChoice integerValue]);
         g_audio_menu = [DmAudioMenuDelegate new];
+        [g_audio_menu prepareMotion];
         NSMenu *am = [[NSMenu alloc] initWithTitle:@"Sound"];
         am.delegate = g_audio_menu;
         am.autoenablesItems = NO;

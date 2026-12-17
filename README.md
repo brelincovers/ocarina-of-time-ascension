@@ -2,7 +2,25 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 1.5.2 · build 9
+## Ascension 1.6 · build 10
+
+Choose Performance → Smooth 60 for a 16:9 TV. This targets 30 rendered
+frames plus up to 30 MetalFX intermediate frames. The scene uses 80%
+linear render scale, 8× surface filtering and MetalFX reconstruction.
+Direct 60 targets 60 native frames at 70% scale. Neither guarantees 60 FPS.
+Keep Match Display for taller screens without interpolation.
+
+Sound → Center Head Tracking uses an optional local Core Motion stream
+on supported headphones. Face forward before choosing it. The first
+sample sets center. Direct tracking disables the mixer's own rotation
+while it supplies angles. Stale data returns control to Apple. No motion
+samples are saved. Use Apple Automatic Tracking to leave calibrated mode.
+
+Diagnostics reports the connected device and save state. A provider error
+keeps play local until a later successful comparison. A pending iCloud
+upload is never labeled up to date.
+
+### Ascension 1.5.2 · build 9
 
 Automatic routes the six-channel game mix through Apple SpatialMixer on
 AirPods Pro 3 and AirPods 4 and requests head tracking. Switching outputs

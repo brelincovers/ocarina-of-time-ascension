@@ -7,6 +7,33 @@
 import AppKit
 import QuartzCore
 import SwiftUI
+import MetalFX
+import GameController
+import CoreAudio
+
+private enum TVProfile {
+    static var interpolation: Bool {
+        guard let gpu = MTLCreateSystemDefaultDevice() else { return false }
+        return gpu.supportsFamily(.metal4) && MTLFXFrameInterpolatorDescriptor.supportsMetal4FX(gpu)
+    }
+    static func settings(generated: Bool) -> [String:String] {
+        ["DM_FPS_TARGET": generated ? "30" : "60", "DM_FRAMEGEN": generated ? "1" : "0",
+         "DM_UPSCALER":"metalfx", "DM_PRESENT_UPSCALE":"off", "DM_SCREEN_ASPECT":"0",
+         "DM_NVN_ANISO":"8", "DM_RENDER_SCALE": generated ? "0.80" : "0.70",
+         "DM_UPSCALER_SHARPNESS":"0.7", "DM_DYNAMIC_RESOLUTION":"0", "DM_FPS_HOLD":"on"]
+    }
+    static func outputName() -> String {
+        var d = AudioDeviceID(0), n = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var a = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDefaultOutputDevice,
+            mScope:kAudioObjectPropertyScopeGlobal, mElement:kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &n, &d) == 0 else { return "System default" }
+        a.mSelector = kAudioObjectPropertyName
+        var name: Unmanaged<CFString>?
+        n = UInt32(MemoryLayout.size(ofValue:name))
+        guard AudioObjectGetPropertyData(d, &a, 0, nil, &n, &name) == 0, let name else { return "System default" }
+        return name.takeRetainedValue() as String
+    }
+}
 
 private func info(_ key: String) -> String? { Bundle.main.object(forInfoDictionaryKey: key) as? String }
 
@@ -39,6 +66,10 @@ enum SaveCheck {
             // Do not turn an unreadable or conflicted cloud save into a first upload.
             let fm = FileManager.default
             let flags = driveFlags(file)
+            if flags?.ubiquitousItemUploadingError != nil || flags?.ubiquitousItemDownloadingError != nil {
+                // A stale provider copy cannot safely authorize a pull or overwrite.
+                report?.sync = false
+            }
             if flags?.ubiquitousItemHasUnresolvedConflicts == true || flags?.ubiquitousItemDownloadingError != nil ||
                 report?.sameTitle == false ||
                 (report?.cloud == 0 && fm.fileExists(atPath: file.path)) {
@@ -272,6 +303,13 @@ struct LauncherView: View {
     private var cloudEnabled: Bool { info("DMAscensionProfile") == "ascension" &&
         (Bundle.main.object(forInfoDictionaryKey: "DMSaveSyncChoice") as? Bool) == true }
 
+    private func applyTV(_ generated: Bool) {
+        let plan = TVProfile.settings(generated: generated)
+        for setting in m.settings {
+            if let value = plan[setting.env] { m.edit(setting, value) }
+        }
+    }
+
     private func refreshCloud() {
         guard cloudEnabled, !refreshing, !checking else { return }
         refreshing = true
@@ -319,6 +357,9 @@ struct LauncherView: View {
                             .help("Check iCloud Drive again. Changes are compared before play.")
                             .accessibilityLabel("iCloud Saves, " + cloudStatus.rawValue)
                             .onAppear { refreshCloud() }
+                            .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
+                                if cloudStatus == .pending || cloudStatus == .unavailable { refreshCloud() }
+                            }
                             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshCloud() }
                         }
                     }.padding(22)
@@ -407,6 +448,11 @@ struct LauncherView: View {
                     let mode = screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1
                     LabeledContent("Display capability", value: mode ? "Extended dynamic range" : "Standard dynamic range")
                 }
+                if let display = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32,
+                   let mode = CGDisplayCopyDisplayMode(display) {
+                    LabeledContent("Output pixels", value: "\(mode.pixelWidth) × \(mode.pixelHeight)")
+                    if mode.refreshRate > 0 { LabeledContent("Refresh rate", value: String(format: "%.2f Hz", mode.refreshRate)) }
+                }
                 LabeledContent("Effective output", value: "Reported by the game after launch")
                 if m.settings.contains(where: { $0.env == "DM_SCREEN_ASPECT" }) {
                     Text("Match Display / Window uses the actual game window’s safe area, including native fullscreen. The effective picture shape is reported in Display and Diagnostics after launch. Resize changes take effect on the next launch.")
@@ -437,16 +483,39 @@ struct LauncherView: View {
                 }
                 Text("Change routing in the in-game Sound menu. Effective output, personalization and head tracking are reported there after playback starts.")
                     .foregroundStyle(.secondary)
-                Text("Automatic uses head tracking on supported AirPods and discrete 5.1 on compatible speakers.")
+                Text("Automatic requests tracking on supported AirPods. For direct motion control, face the screen and choose Sound → Center Head Tracking during play.")
                     .foregroundStyle(.secondary)
             }
         case .diagnostics:
+            Section("System status") {
+                TimelineView(.periodic(from: .now, by: 3)) { _ in
+                    let screen = NSApp.keyWindow?.screen ?? NSScreen.main
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledContent("Screen", value: screen?.localizedName ?? "Default")
+                        LabeledContent("GPU", value: MTLCreateSystemDefaultDevice()?.name ?? "Unknown")
+                        LabeledContent("MetalFX interpolation", value: TVProfile.interpolation ? "Supported" : "Unavailable")
+                        LabeledContent("Audio", value: TVProfile.outputName())
+                        LabeledContent("Controller", value: GCController.controllers().first?.vendorName ?? "None connected")
+                        LabeledContent("iCloud", value: cloudStatus.rawValue)
+                    }
+                }
+            }
             Section("Runtime status") {
+                if cloudStatus == .unavailable {
+                    Text("Playing locally. iCloud Drive must confirm access before Ascension can compare or replace progress.")
+                }
                 Text("Frame timing and audio counters become available during gameplay. The Performance HUD can be enabled above.")
                     .foregroundStyle(.secondary)
                 Button("Reset to tested defaults") { m.reset() }.disabled(!m.changed)
             }
         case .performance:
+            Section("TV • 16:9") {
+                HStack {
+                    Button("Smooth 60") { applyTV(true) }.disabled(!TVProfile.interpolation)
+                    Button("Direct 60") { applyTV(false) }
+                }
+                Text("Smooth targets 30 rendered frames plus 30 interpolated frames. Direct targets 60 rendered frames at lower scene resolution. Both retain full-size menus and 8× filtering.").foregroundStyle(.secondary)
+            }
             Section("Frame pacing") {
                 Text("The frame-rate target is a request. Enable the Performance HUD in Diagnostics to check actual pacing.").foregroundStyle(.secondary)
             }

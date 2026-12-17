@@ -17,6 +17,7 @@ typedef void (*dm_spatial_pull_s16)(void *context, int16_t *interleaved51, size_
 dm_apple_spatial *dm_apple_spatial_create(double sample_rate, dm_spatial_pull_s16 pull,
                                           void *context, int want_head_tracking, int allow_personalized, int built_in_speakers);
 int dm_apple_spatial_uses_built_in_speakers(const dm_apple_spatial *mixer);
+int dm_apple_pose(dm_apple_spatial *m, int manual, float yaw, float pitch, float roll);
 void dm_apple_spatial_destroy(dm_apple_spatial *mixer);
 // Call only while the unit is initialized and with no concurrent destroy.
 // Input is pulled synchronously from pull(). Returns false on render failure.

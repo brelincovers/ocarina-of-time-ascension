@@ -242,7 +242,7 @@ def info_plist(a, minos, icon):
          # the launcher's commands for a front end (launcher.c; docs/frontends.md): an app without the key starts the game whatever it is given, so a front end asks only an app that lists one
          'DMLauncherCommands': ['update-prewarm']}
     if a.bundle_id == ASCENSION_LATEST_BUNDLE:
-        p.update(DMSaveSyncChoice=True, CFBundleShortVersionString='1.5.2', CFBundleVersion='9', LSSupportsGameMode=True, DMAscensionProfile='ascension')
+        p.update(DMSaveSyncChoice=True, CFBundleShortVersionString='1.6', CFBundleVersion='10', NSMotionUsageDescription='Check AirPods motion for spatial audio and center the sound field.', LSSupportsGameMode=True, DMAscensionProfile='ascension')
         p.pop('DMLauncherCommands', None)
     if icon: p['CFBundleIconFile'] = 'AppIcon'
     if a.bundle_id != ASCENSION_LATEST_BUNDLE and getattr(a, 'prewarm_upload_url', None) and Path(a.msl).name not in ('vk', 'gl'):

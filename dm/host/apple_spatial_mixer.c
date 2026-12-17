@@ -10,7 +10,7 @@ struct dm_apple_spatial {
     AudioUnit unit;
     dm_spatial_pull_s16 pull;
     void *context;
-    int head_tracking_property_set;
+    int head_tracking_property_set, manual;
     int built_in_speakers;
     AudioTimeStamp stamp;
 };
@@ -154,7 +154,31 @@ int dm_apple_spatial_render(dm_apple_spatial *m, int16_t *out, size_t frames) {
     }
     return 1;
 }
+// Control thread only. Never combine device rotation with SpatialMixer auto rotation.
+int dm_apple_pose(dm_apple_spatial *m, int manual, float yaw, float pitch, float roll) {
+    if (!m || m->built_in_speakers || !isfinite(yaw) || !isfinite(pitch) || !isfinite(roll)) return 0;
+    if (!manual && !m->manual) return 1;
+    if (manual && !m->manual) {
+        UInt32 off = 0;
+        if (AudioUnitSetProperty(m->unit, kAudioUnitProperty_SpatialMixerEnableHeadTracking,
+            kAudioUnitScope_Global, 0, &off, sizeof off)) return 0;
+        m->manual = 1;
+    }
+    OSStatus a = AudioUnitSetParameter(m->unit, kSpatialMixerParam_HeadYaw, kAudioUnitScope_Global, 0, manual ? yaw : 0, 0);
+    OSStatus b = AudioUnitSetParameter(m->unit, kSpatialMixerParam_HeadPitch, kAudioUnitScope_Global, 0, manual ? pitch : 0, 0);
+    OSStatus c = AudioUnitSetParameter(m->unit, kSpatialMixerParam_HeadRoll, kAudioUnitScope_Global, 0, manual ? roll : 0, 0);
+    if (!manual || a || b || c) {
+        if (manual) { dm_apple_pose(m, 0, 0, 0, 0); return 0; }
+        UInt32 on = 1;
+        m->head_tracking_property_set = !AudioUnitSetProperty(m->unit, kAudioUnitProperty_SpatialMixerEnableHeadTracking,
+            kAudioUnitScope_Global, 0, &on, sizeof on);
+        m->manual = 0;
+    }
+    return !a && !b && !c;
+}
+
 int dm_apple_spatial_head_tracking_requested(const dm_apple_spatial *m) {
+    if (m && m->manual) return 1;
     if (!m || !m->head_tracking_property_set) return 0;
     UInt32 enabled = 0, size = sizeof enabled;
     OSStatus status = AudioUnitGetProperty(m->unit, kAudioUnitProperty_SpatialMixerEnableHeadTracking,
