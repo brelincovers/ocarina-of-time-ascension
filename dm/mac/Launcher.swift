@@ -28,6 +28,7 @@ private enum TVProfile {
             let mask = (enabled("AscensionShadows14") ? 1 : 0) + (enabled("AscensionWater14") ? 2 : 0)
             var paths = getenv("DM_ROMFS_OVERLAY").map { String(cString: $0).split(separator: ":").map(String.init) } ?? []
             var groups = (prefs.object(forKey: "AscensionFoliage14") as? Bool ?? false) ? ["foliage"] : []
+            if !(prefs.object(forKey: "AscensionFieldDof17") as? Bool ?? false) { groups.append("focus") }
             if mask != 0 { groups.append("scene" + String(mask)) }
             for group in groups {
                 let path = root.appendingPathComponent(group).path
@@ -349,6 +350,7 @@ struct LauncherView: View {
     @AppStorage("AscensionQuality20") private var sceneQuality = "balanced"
     @AppStorage("AscensionEdges20") private var edges = "temporal"
     @AppStorage("AscensionFoliage14") private var foliage = false
+    @AppStorage("AscensionFieldDof17") private var fieldDof = false
     @AppStorage("AscensionShadows14") private var shadows = true
     @AppStorage("AscensionWater14") private var water = true
     @AppStorage("AscensionHighlights20") private var highlights = "natural"
@@ -537,6 +539,7 @@ struct LauncherView: View {
                         }
                         Text("Balanced targets 30 FPS on TV and 40 FPS on ProMotion. Higher scales can reduce frame rate.").foregroundStyle(.secondary)
                     }
+                    Toggle("Depth of field during gameplay", isOn: $fieldDof)
                     Toggle("Extend existing vegetation distances", isOn: $foliage)
                     Toggle("Higher resolution shadows", isOn: $shadows)
                     Toggle("Enhanced water reflections", isOn: $water)
@@ -549,7 +552,7 @@ struct LauncherView: View {
                     if m.values["DM_UPSCALER"] != "metalfx" || m.values["DM_FRAMEGEN"] == "1" || Double(m.values["DM_UPSCALER_SHARPNESS"] ?? "1") == 1 {
                         Text("Edge smoothing needs MetalFX Spatial, sharpness below 100% and frame generation off.").foregroundStyle(.secondary)
                     } else {
-                        Text("Temporal AA tracks moving edges with motion vectors and depth. It falls back to Stabilized when camera or depth data is missing. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
+                        Text("Temporal AA tracks moving edges with motion vectors and depth. It keeps the same edge filter when camera or depth data is missing. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
                     }
                 }
             }

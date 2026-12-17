@@ -391,7 +391,7 @@ int main(int argc, char **argv) { @autoreleasepool {
                     _Float16 row[128][4];
                     [output getBytes:row bytesPerRow:128*8 fromRegion:MTLRegionMake2D(0,32,128,1) mipmapLevel:0];
                     if (!cut) resolvedEdge=row[86][0];
-                    else CHECK(resolvedEdge>row[86][0]+.001f && resolvedEdge<=.801f,"valid foreground affects resolved output, depth cut drops it");
+                    else { fprintf(stderr,"motion: foreground %.6f, rejected %.6f\n",resolvedEdge,(float)row[86][0]); CHECK(resolvedEdge>row[86][0]+.001f && resolvedEdge<=.801f,"valid foreground affects resolved output, depth cut drops it"); }
                     _Float16 vec[16][32][4];
                     [field getBytes:vec bytesPerRow:32*8 fromRegion:MTLRegionMake2D(0,0,32,16) mipmapLevel:0];
                     CHECK(vec[8][2][2]==0,"stationary background needs no correction");
@@ -399,6 +399,31 @@ int main(int argc, char **argv) { @autoreleasepool {
                         CHECK(vec[8][8][0]==-8 && vec[8][8][2]>.5,"right-moving edge points back left");
                         CHECK(vec[8][21][0]==8 && vec[8][21][2]>.5,"left-moving edge points back right");
                     } else CHECK(vec[8][8][2]==0 && vec[8][21][2]==0,"unrelated depth rejects old edges");
+                }
+                // Hold a stair-stepped line still, then remove camera history.
+                // Both paths must give the same edge without washing out the flats.
+                _Float16 line[64][128][4], reference[128][4];
+                for (int y=0;y<64;y++) for (int x=0;x<128;x++) {
+                    float value=x>=48+y/2 ? .8f : .03f;
+                    for (int c=0;c<3;c++) line[y][x][c]=value;
+                    line[y][x][3]=1;
+                }
+                [current replaceRegion:MTLRegionMake2D(0,0,128,64) mipmapLevel:0 withBytes:line bytesPerRow:128*8];
+                test.params[16]=0;
+                for (int pass=0;pass<2;pass++) {
+                    mtl_sub_begin();
+                    CHECK(copy_t2t_mix(current,output,0,0,0,0,&region,&region,1,0,current,.5f,nil,3,pass?NULL:&test),"diagonal resolve");
+                    CHECK(mtl_wait(mtl_sub_commit(),5000000000ull) && !mtl_last_commit_error(),"diagonal completes");
+                    _Float16 row[128][4];
+                    [output getBytes:row bytesPerRow:128*8 fromRegion:MTLRegionMake2D(0,32,128,1) mipmapLevel:0];
+                    CHECK(row[32][0]<.031f && row[96][0]>.798f,"flat regions retain contrast");
+                    CHECK(row[63][0]>.04f && row[63][0]<.38f && row[64][0]>.42f,"stair step receives bounded coverage");
+                    if (!pass) memcpy(reference,row,sizeof row);
+                    else {
+                        float peak=0;
+                        for (int x=0;x<128;x++) peak=fmaxf(peak,fabsf(row[x][0]-reference[x][0]));
+                        CHECK(peak<.001f,"no focus jump when resolved without depth");
+                    }
                 }
                 for (id<MTLTexture> tex in @[current,old,output,next,field]) defer_obj_release(tex);
             }

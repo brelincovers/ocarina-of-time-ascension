@@ -12,10 +12,40 @@ fragment float4 fsa(V in [[stage_in]], texture2d<float> t [[texture(0)]], sample
 // fs with each colour channel squared, keeping its sign: c * |c| (COPY_T2T_SQUARE: an upscaler's square-rooted input into linear colour, up_mfx_encode)
 fragment float4 fsq(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; float4 c = t.sample(s, st / p[1].zw, level(0)); return float4(c.rgb * abs(c.rgb), c.a); }
+// Use the same fixed spatial footprint with and without valid history. Filter
+// along a contour, preserving contrast across it and limiting isolated peaks.
+struct AscEdge { float4 color; float3 low, high; float edge; };
+static inline AscEdge ascEdge(texture2d<float> scene, texture2d<float> source,
+                             sampler s, float2 uv, float2 px, float softness) {
+    float4 center=scene.sample(s,uv,level(0));
+    float3 a=scene.sample(s,uv+float2(px.x,0),level(0)).rgb;
+    float3 b=scene.sample(s,uv-float2(px.x,0),level(0)).rgb;
+    float3 c=scene.sample(s,uv+float2(0,px.y),level(0)).rgb;
+    float3 d=scene.sample(s,uv-float2(0,px.y),level(0)).rgb;
+    float3 low=min(min(a,b),min(c,d)), high=max(max(a,b),max(c,d));
+    float3 mean=(a+b+c+d)*.25f;
+    float3 w=float3(.2126f,.7152f,.0722f);
+    float contrast=dot(max(high,center.rgb)-min(low,center.rgb),w);
+    float edge=smoothstep(.065f,.32f,contrast/max(dot(mean,w),.025f));
+    float outlier=saturate(abs(dot(center.rgb-mean,w))/max(contrast,.002f));
+    float4 base=source.sample(s,uv,level(0));
+    float4 result=mix(center,base,softness*(.32f+.68f*softness));
+    if (edge>0) {
+        float2 tangent=float2(dot(c-d,w),dot(b-a,w));
+        float strength=max(abs(tangent.x),abs(tangent.y));
+        float2 delta=px*tangent*(1.15f/max(strength,.0001f));
+        float3 along=.5f*(scene.sample(s,uv+delta,level(0)).rgb+scene.sample(s,uv-delta,level(0)).rgb);
+        float alignment=saturate(strength/max(contrast,.002f));
+        result.rgb=mix(result.rgb,clamp(along, min(low,center.rgb),max(high,center.rgb)),edge*alignment*.49f);
+        result.rgb=mix(result.rgb,mean,edge*outlier*outlier*.32f);
+    }
+    return {result,min(low,result.rgb),max(high,result.rgb),edge};
+}
 // The copies around MetalFX's spatial scaler (up_mfx_encode). p[2].x = blend with t1, a smooth picture of the same rectangle (0 = none); p[2].y = 1: the colour squared, sign kept
 // (square-root-encoded colour into linear); p[2].zw = t1's coordinate per source texel of the rectangle
 fragment float4 fsup(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> history [[texture(2)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; float4 c = t.sample(s, st / p[1].zw, level(0));
+  if (p[2].y == -3.f) return ascEdge(t,t1,s,st/p[1].zw,1.f/p[1].zw,p[2].x).color;
   if (p[2].x > 0) c = mix(c, t1.sample(s, (st - p[0].xy) * p[2].zw, level(0)), p[2].x);
   // Negative mode: reduce stair steps along the local edge tangent. Work
   // in linear RGB but estimate contrast in a perceptual space for HDR.
@@ -131,22 +161,10 @@ fragment AscResolved ascTemporal(V in [[stage_in]], texture2d<float> scene [[tex
         depth2d<float> depth [[texture(3)]], texture2d<float> vectors [[texture(4)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
     float2 uv = (in.p.xy-p[1].xy)*p[2].zw;
     float2 px = p[2].zw;
-    float4 center = scene.sample(s,uv,level(0));
-    float3 a = scene.sample(s,uv+float2(px.x,0),level(0)).rgb;
-    float3 b = scene.sample(s,uv-float2(px.x,0),level(0)).rgb;
-    float3 c = scene.sample(s,uv+float2(0,px.y),level(0)).rgb;
-    float3 d = scene.sample(s,uv-float2(0,px.y),level(0)).rgb;
-    float3 lo = min(min(a,b),min(c,d)), hi = max(max(a,b),max(c,d));
-    float3 mean = (a+b+c+d)*0.25f;
-    float3 luma = float3(.2126f,.7152f,.0722f);
-    float contrast = dot(max(hi,center.rgb)-min(lo,center.rgb),luma);
-    float outlier = saturate(abs(dot(center.rgb-mean,luma))/max(contrast,0.002f));
-    float4 base = source.sample(s,uv,level(0));
-    float4 result = mix(center,base,p[2].x);
-    float edge = smoothstep(.04f,.25f,contrast/max(dot(mean,luma),.02f));
-    result.rgb = mix(result.rgb,mean,edge*outlier*outlier*.32f);
-    // Jitter only the reconstruction footprint. Game projections and UI
-    // coordinates stay unchanged, including the tall-display patch.
+    AscEdge local=ascEdge(scene,source,s,uv,px,p[2].x);
+    float4 result=local.color;
+    float edge=local.edge;
+    float3 luma=float3(.2126f,.7152f,.0722f);
     float z = depth.read(uint2(uv*float2(depth.get_width(),depth.get_height())));
     float4 clip = float4x4(p[3],p[4],p[5],p[6]) * float4(uv*float2(2,-2)+float2(-1,1),z*2-1,1);
     if (p[7].x > 0 && z < 1 && clip.w > 1e-6f) {
@@ -186,10 +204,12 @@ fragment AscResolved ascTemporal(V in [[stage_in]], texture2d<float> scene [[tex
             float norm = max(.025f,dot(max(result.rgb,h.rgb),luma));
             trust *= 1-smoothstep(.18f,.70f,max(delta.x,max(delta.y,delta.z))/norm);
             trust *= 1-smoothstep(12.f,96.f,motion);
-            float3 clamped = clamp(h.rgb,min(lo,result.rgb),max(hi,result.rgb));
-            float3 tap = scene.sample(s,uv+p[7].yz*px,level(0)).rgb;
-            float3 current = mix(result.rgb,tap,.18f*trust*edge);
-            result.rgb = mix(current,clamped,.68f*trust*edge);
+            // Bound the correction itself. Fractional reprojection must not
+            // repeatedly low-pass an edge while the camera moves.
+            float3 radius=(local.high-local.low)*.16f;
+            float3 residual=clamp(h.rgb,local.low,local.high)-result.rgb;
+            float historyWeight=mix(.62f,.45f,smoothstep(.25f,4.f,motion));
+            result.rgb+=clamp(residual,-radius,radius)*(historyWeight*trust*edge);
         }
     }
     return {result,float4(result.rgb,ascDepth(z))};

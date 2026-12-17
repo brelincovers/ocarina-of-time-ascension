@@ -31615,7 +31615,7 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
         p[4] = dr->xoffset; p[5] = dr->yoffset; p[6] = sw; p[7] = sh;
         if (mix) { p[8] = blend;
             // Only Ascension's linear scene resolve, before HUD composition.
-            p[9] = previous ? -2.f : aa ? -1.f : 0.f; p[10] = 1.f / sr->width; p[11] = 1.f / sr->height; }
+            p[9] = aa == 3 ? -3.f : previous ? -2.f : aa ? -1.f : 0.f; p[10] = 1.f / sr->width; p[11] = 1.f / sr->height; }
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         if (state) {
             memcpy(p+12, state->params, sizeof state->params);
@@ -35519,8 +35519,6 @@ static int asc_prepare(NSUInteger cw, NSUInteger ch, NSUInteger w, NSUInteger h,
         taa.params[c*4+r]=isfinite(a) ? a : 0;
     }
     taa.params[16]=ok;
-    taa.params[17]=(f&1) ? .25f : -.25f;
-    taa.params[18]=(f&2) ? .25f : -.25f;
     memcpy(taa.vp,vp,sizeof vp);
     taa.cw=cw; taa.ch=ch; taa.frame=f; taa.stamp=stamp; taa.depth=depth;
     return 1;
@@ -35608,7 +35606,7 @@ static int up_mfx_encode(NvShader *cs) {
     int temporal = aa==3 && !sout && !orr.xoffset && !orr.yoffset && orr.width==out.width && orr.height==out.height
         && asc_prepare(cw,ch,out.width,out.height,stamp);
     if (!temporal) taa.ready=0;
-    int track = aa >= 2 && !temporal && !sin && color == e->in && cw * ch <= 4096ul * 2160;
+    int track = aa == 2 && !sin && color == e->in && cw * ch <= 4096ul * 2160;
     int compatible = track && prior && prior.width == cw && prior.height == ch && prior.pixelFormat == color.pixelFormat
         && priorW == orr.width && priorH == orr.height;
     uint64_t frameID = atomic_load(&g_cur_frame);
@@ -35622,6 +35620,24 @@ static int up_mfx_encode(NvShader *cs) {
     if (!sout && !resolved && !copy_t2t_mix(drawn, out, 0, 0, 0, 0, &at0o, &orr, blend > 0, 0, color, blend, valid ? prior : nil, aa, NULL)) {
         priorTime = 0;
         args_dirty_all(); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
+    }
+    if (aa==3) {
+        static unsigned samples, history, reset, fallback, changes, reported;
+        static NSUInteger lastW, lastH, outW, outH;
+        int resize=lastW!=cw || lastH!=ch || outW!=orr.width || outH!=orr.height;
+        if (resize) {
+            lastW=cw; lastH=ch; outW=orr.width; outH=orr.height;
+            if (++changes<=8) MLOG("Ascension AA: scene %lux%lu -> %dx%d",cw,ch,orr.width,orr.height);
+        }
+        if (!resolved) fallback++;
+        else if (taa.params[16]) history++;
+        else reset++;
+        if (++samples==300 || !reported) {
+            reported=1;
+            MLOG("Ascension AA: %u resolves, %u motion history, %u reset, %u spatial fallback, %u size changes",
+                 samples,history,reset,fallback,changes);
+            samples=history=reset=fallback=changes=0;
+        }
     }
     args_dirty_all();
     atomic_store(&g_up_last_scaler, 2);

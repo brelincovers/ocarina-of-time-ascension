@@ -4,6 +4,7 @@ from struct import pack, unpack_from
 from romfs_image import read_index
 
 SCENE = 'gsys/ModelSceneConfigParam/Main.gsys__ModelSceneConfigParam.bgyml'
+FIELD_DOF = 'agl/DepthOfFieldParam/MainField.agl__DepthOfFieldParam.bgyml'
 OUTDOOR = ('HyruleField_', 'KokiriForest_', 'KakarikoVillage_', 'LostWood_', 'ZoraRiver_',
            'ZoraDomain_', 'ZoraFountain_', 'Graveyard_', 'SacredForestMeadow_', 'DeathMountainTrail_',
            'HyruleCastle.', 'GerudoValley_')
@@ -61,6 +62,16 @@ def generate(image, destination):
         path = destination/group/name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
+
+    # Disable only the field lens pass. Leave its allocations, UI, capture
+    # and all other profiles alone. Skip unknown layouts on other revisions.
+    if (FIELD_DOF in index if index is not None else (image/FIELD_DOF).is_file()):
+        field = bytearray(load(FIELD_DOF))
+        for key, kind, pos in entries(field, word(field, 12)):
+            if key == 'Enable' and kind == 0xd0 and word(field, pos) == 1:
+                field[pos:pos+4] = pack('<I', 0)
+                write('focus', FIELD_DOF, field)
+                break
 
     # Keep the UI scene and baked shadows intact. Separate variants are needed
     # because shadow and reflection fields share the same runtime document.
