@@ -2,7 +2,16 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 1.5 · build 7
+## Ascension 1.5.1 · build 8
+
+The Mac launcher shows iCloud Drive status above the settings. Click the
+status to check again. The game keeps a local save and syncs committed
+progress through iCloud Drive → nxnative Saves → 0400486024DEC000.
+If both copies changed, choose which save to use when starting the game.
+Play Offline keeps progress on this Mac until a later sync. Use the same
+iCloud account and title on each Mac, and finish saving before switching.
+
+### Ascension 1.5 rendering changes
 
 This update combines Ascension’s Mac launcher and native MetalFX interpolation with
 nxnative at 87100a3e3. The full shader build uses translation chain 61b12039b76a.

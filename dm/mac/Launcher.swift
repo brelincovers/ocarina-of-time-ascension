@@ -22,22 +22,65 @@ enum SaveCheck {
     enum Outcome { case play(String?), retry, cancel }
 
     /// Blocks while the cloud's file comes (SaveSyncReport.waitMs at most): call it off the main thread. nil: no report (sync is then left to the host as before)
-    static func report() -> SaveSyncReport? {
+    static func report(wait: Int32 = SaveSyncReport.waitMs) -> SaveSyncReport? {
         // getenv, not ProcessInfo.environment: launcher.c sets DM_SAVE and applies the env files in this process before the window
         guard let save = getenv("DM_SAVE") else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
         guard let id = info("DMTitleID"), !id.isEmpty else { fputs("launcher: save sync: no DMTitleID\n", stderr); return nil }
         // the folder as launcher.c will pass it (cloud_saves_folder): DM_SAVE_SYNC from the launch environment or an env file, else the window's choice; "0" = off
         let folder = getenv("DM_SAVE_SYNC").map { String(cString: $0) } ?? (UserDefaults.standard.string(forKey: "cloudSaves.folder") ?? "")
         var buf = [CChar](repeating: 0, count: 1024)
-        let r = (folder.isEmpty ? "0" : folder).withCString { save_sync_report(save, id, $0, SaveSyncReport.waitMs, &buf, buf.count) }
-        let line = String(cString: buf)
+        let r = (folder.isEmpty ? "0" : folder).withCString { save_sync_report(save, id, $0, wait, &buf, buf.count) }
+        let line = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
         guard r == 0 else { fputs("launcher: save sync: no report on \(String(cString: save))\n", stderr); return nil }
         fputs("launcher: save sync: \(line)\n", stderr)
-        return SaveSyncReport(line: line)
+        var report = SaveSyncReport(line: line)
+        if folder == "icloud", let file = cloudFile(id) {
+            // An invalid file is reported as absent by the generic engine.
+            // Do not turn an unreadable or conflicted cloud save into a first upload.
+            let fm = FileManager.default
+            let flags = driveFlags(file)
+            if flags?.ubiquitousItemHasUnresolvedConflicts == true || flags?.ubiquitousItemDownloadingError != nil ||
+                report?.sameTitle == false ||
+                (report?.cloud == 0 && fm.fileExists(atPath: file.path)) {
+                report?.cloud = -1
+            }
+        }
+        return report
+    }
+
+    static func cloudFile(_ id: String) -> URL? {
+        guard !id.isEmpty, !id.contains("/") else { return nil }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Mobile Documents/com~apple~CloudDocs/nxnative Saves")
+            .appending(component: id.uppercased()).appending(component: "save.dmsync")
+    }
+
+    // File Provider may expose a per-item upload error only via directory enumeration.
+    static func driveFlags(_ file: URL) -> URLResourceValues? {
+        let keys: Set<URLResourceKey> = [.isUbiquitousItemKey, .ubiquitousItemIsUploadedKey,
+            .ubiquitousItemIsUploadingKey, .ubiquitousItemUploadingErrorKey, .ubiquitousItemDownloadingErrorKey,
+            .ubiquitousItemDownloadingStatusKey, .ubiquitousItemHasUnresolvedConflictsKey]
+        let siblings = try? FileManager.default.contentsOfDirectory(at: file.deletingLastPathComponent(),
+            includingPropertiesForKeys: Array(keys))
+        let item = siblings?.first { $0.lastPathComponent == file.lastPathComponent } ?? file
+        return try? item.resourceValues(forKeys: keys)
+    }
+
+    static func status() -> AscensionSyncStatus {
+        guard let id = info("DMTitleID"), let file = cloudFile(id),
+              let r = report(wait: 2500) else { return .unavailable }
+        let flags = driveFlags(file)
+        let current = flags?.isUbiquitousItem == true && flags?.ubiquitousItemIsUploaded == true &&
+            flags?.ubiquitousItemDownloadingStatus == .current && flags?.ubiquitousItemIsUploading != true
+        let failed = flags?.ubiquitousItemUploadingError != nil || flags?.ubiquitousItemDownloadingError != nil
+        return AscensionSyncStatus.resolve(r, current: current, failed: failed,
+            fileConflict: flags?.ubiquitousItemHasUnresolvedConflicts == true)
     }
 
     /// The question the report needs, as a modal alert; `cancel` names the way back ("Cancel" to the window, "Quit" without one)
     static func ask(_ r: SaveSyncReport?, cancel: String) -> Outcome {
+        if let mode = getenv("DM_SAVE_SYNC"), String(cString: mode) == "icloud",
+           r == nil || r?.sync == false { return .play("offline") }
         switch SaveSyncReport.step(r) {
         case .play(let choice): return .play(choice)
         case .choose:
@@ -58,8 +101,8 @@ enum SaveCheck {
             }
         case .unreadable:
             let a = NSAlert()
-            a.messageText = SaveSyncReport.unreadableTitle
-            a.informativeText = r?.unreadableMessage(here: "Mac") ?? ""
+            a.messageText = "Couldn’t verify the iCloud save"
+            a.informativeText = "You can keep playing on this Mac. Your progress will stay here until Ascension can compare both saves."
             a.addButton(withTitle: "Play This Mac's Save")
             a.addButton(withTitle: "Try Again")
             a.addButton(withTitle: cancel)
@@ -92,7 +135,7 @@ enum SaveCheck {
                 DispatchQueue.main.async { if box.waiting { app.abortModal() } }   // runs inside the waiting alert's modal loop, if there is one
             }
             if sem.wait(timeout: .now() + 0.5) == .timedOut {   // a cloud file to download: say so, and let the player go on without it
-                app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
+                app.setActivationPolicy(.regular); app.activate()
                 let a = NSAlert()
                 a.messageText = "Checking the cloud save…"
                 a.informativeText = "Waiting for iCloud to deliver this game's save."
@@ -106,8 +149,8 @@ enum SaveCheck {
                 sem.wait()   // aborted: the report is in
             }
             box.lock.lock(); let r = box.report; box.lock.unlock()
-            if case .play(let choice) = SaveSyncReport.step(r) { apply(choice); return true }
-            app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
+            if case .play = SaveSyncReport.step(r), case .play(let choice) = ask(r, cancel: "Quit") { apply(choice); return true }
+            app.setActivationPolicy(.regular); app.activate()
             switch ask(r, cancel: "Quit") {
             case .play(let choice): apply(choice); return true
             case .retry: continue
@@ -224,6 +267,23 @@ struct LauncherView: View {
     @State private var checking = false
     @State private var check = 0   // which Play the running check is for: one the player went on from without it is dropped
 
+    @State private var cloudStatus = AscensionSyncStatus.checking
+    @State private var refreshing = false
+    private var cloudEnabled: Bool { info("DMAscensionProfile") == "ascension" &&
+        (Bundle.main.object(forInfoDictionaryKey: "DMSaveSyncChoice") as? Bool) == true }
+
+    private func refreshCloud() {
+        guard cloudEnabled, !refreshing, !checking else { return }
+        refreshing = true
+        DispatchQueue.global(qos: .utility).async {
+            let result = SaveCheck.status()
+            DispatchQueue.main.async {
+                refreshing = false
+                if !checking { cloudStatus = result }
+            }
+        }
+    }
+
     @State private var page = AscensionPage.display
     @AppStorage("DMSpatialAudioRouteV2") private var audioMode = 0
     @AppStorage("DMSpeakerOutputPreference") private var speakerMode = 0
@@ -245,6 +305,22 @@ struct LauncherView: View {
                             Text("Ascension").font(.title2.weight(.semibold))
                             Text("Ocarina of Time · Apple Silicon Edition").foregroundStyle(.secondary)
                         }
+                        if cloudEnabled {
+                            Spacer(minLength: 8)
+                            Button { refreshCloud() } label: {
+                                VStack(alignment: .trailing, spacing: 4) {
+                                    Label("iCloud Saves", systemImage: cloudStatus.symbol)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(checking || refreshing ? "Checking…" : cloudStatus.rawValue)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .help("Check iCloud Drive again. Changes are compared before play.")
+                            .accessibilityLabel("iCloud Saves, " + cloudStatus.rawValue)
+                            .onAppear { refreshCloud() }
+                            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshCloud() }
+                        }
                     }.padding(22)
                     Divider()
                     Form {
@@ -265,7 +341,12 @@ struct LauncherView: View {
                 Toggle("Show this window at launch", isOn: $show).toggleStyle(.checkbox)
                 Spacer()
                 Button("Quit") { done(false) }
-                Button("Launch Game") { done(true) }
+                if checking {
+                    ProgressView().controlSize(.small)
+                    Button("Play Offline") { checking = false; SaveCheck.apply("offline"); done(true) }
+                }
+                Button("Launch Game") { if cloudEnabled { start() } else { done(true) } }
+                    .disabled(checking)
                     .buttonStyle(.borderedProminent).controlSize(.large).keyboardShortcut(.defaultAction)
             }.padding(16)
         }

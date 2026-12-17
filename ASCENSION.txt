@@ -1,7 +1,7 @@
 OCARINA OF TIME (ASCENSION)
 ==========================
 
-Release 1.5 | Apple silicon Mac | macOS 26.6 or later
+Release 1.5.1 | Apple silicon Mac | macOS 26.6 or later
 
 Ascension is a macOS build of Ocarina of Time for Switch 2, based on
 nxnative. It includes a pre-launch settings window, native HDR10 on

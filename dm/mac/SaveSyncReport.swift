@@ -78,3 +78,37 @@ struct SaveSyncReport {
             + "until it has been compared with the cloud's at a later start."
     }
 }
+
+#if os(macOS)
+enum AscensionSyncStatus: String {
+    case checking = "Checking…"
+    case synced = "Up to date"
+    case conflict = "Choose save at launch"
+    case unavailable = "Sync unavailable"
+    case local = "Saved on this Mac"
+    case pending = "Sync pending"
+    case ready = "Ready for first save"
+    case different = "Update at launch"
+    case driveConflict = "iCloud conflict"
+
+    static func resolve(_ report: SaveSyncReport, current: Bool, failed: Bool,
+                        fileConflict: Bool) -> Self {
+        if fileConflict { return .driveConflict }
+        if !report.sync || report.cloud < 0 || !report.sameTitle || failed { return .unavailable }
+        if report.conflict { return .conflict }
+        if report.cloud == 0 { return report.localHash.isEmpty ? .ready : .local }
+        if report.cloudHash.isEmpty { return .unavailable }
+        if report.localHash != report.cloudHash { return .different }
+        return current ? .synced : .pending
+    }
+
+    var symbol: String {
+        switch self {
+        case .synced: return "checkmark.icloud"
+        case .driveConflict, .conflict, .unavailable: return "exclamationmark.icloud"
+        case .checking, .pending, .different: return "arrow.triangle.2.circlepath.icloud"
+        default: return "icloud"
+        }
+    }
+}
+#endif

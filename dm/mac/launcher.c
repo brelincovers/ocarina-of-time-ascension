@@ -229,7 +229,13 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/env.txt", dm); env_file(p);
     setenv("DM_ENV_FILE_KEYS", g_file_keys ? g_file_keys : "", 1); setenv("DM_ENV_LAUNCH_KEYS", g_launch_keys ? g_launch_keys : "", 1);
     free(g_file_keys); free(g_launch_keys);
-    if (isolated) setenv("DM_SAVE_SYNC", "", 1);
+    // Keep the private Ascension profile, but sync only the committed save.
+    // The host resolves "icloud" to its title-scoped iCloud Drive store.
+    if (ascension_latest_20261115) {
+        setenv("DM_SAVE_SYNC", "icloud", 1);
+        // A headless launch must never choose divergent progress by date.
+        setenv("DM_SAVE_SYNC_CHOICE", "ask", 1);
+    } else if (isolated) setenv("DM_SAVE_SYNC", "", 1);
     setenv("DM_SAVE", save, isolated);   // before the window: its cloud-save check compares this save with the cloud's (Launcher.swift SaveCheck)
     extern void dm_ascension_migrate_preferences(void);
     if (ascension_framegen) dm_ascension_migrate_preferences();
@@ -246,12 +252,11 @@ int main(int argc, char **argv) {
         setenv("DM_RT", "0", 0);
         setenv("DM_EXPERIMENTAL_HDR", "1", 0);
         setenv("DM_AUDIO_51", "1", 0);
-        setenv("DM_SAVE_SYNC", "", 1);
         if (ascension) {
             setenv("DM_GFX_SCALE", "0", 0);
             setenv("DM_NVN_ENC_THREAD", "1", 0);
         }
-        fprintf(stderr, "launcher: isolated saves at %s (cloud sync off)\n", save);
+        fprintf(stderr, "launcher: isolated saves at %s (sync %s)\n", save, ascension_latest_20261115 ? "iCloud Drive" : "off");
     } else cloud_saves_folder();
     if (ascension) {
         const char *hdr = getenv("DM_EXPERIMENTAL_HDR"), *op = getenv("DM_OPMODE");
