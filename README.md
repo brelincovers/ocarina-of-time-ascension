@@ -2,7 +2,7 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 2.0 · build 15
+## Ascension 2.0 · build 16
 
 Temporal AA defaults on for new profiles. With MetalFX Spatial, frame generation
 off and sharpness below 100%, it reprojects the previous resolved scene using
@@ -16,8 +16,9 @@ per-mesh data. Fast movement, repeated textures and disocclusions can still
 cause trails. Choose Spatial to disable history.
 
 Three independent Graphics controls use private settings generated from the
-local game at packaging time. Outdoor profiles extend foliage distances,
-main shadow maps request 1536 per side, and the water option requests
+local game at packaging time. Foliage uses original files by default. The optional distance control only
+changes existing float values in place, preserving resource sizes and key tables.
+The main shadow maps request 1536 per side, and the water option requests
 reflections, full updates and a 256 cube map limit. Scene support varies.
 The original game image stays intact.
 

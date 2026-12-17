@@ -27,7 +27,7 @@ private enum TVProfile {
             func enabled(_ key: String) -> Bool { prefs.object(forKey: key) as? Bool ?? true }
             let mask = (enabled("AscensionShadows14") ? 1 : 0) + (enabled("AscensionWater14") ? 2 : 0)
             var paths = getenv("DM_ROMFS_OVERLAY").map { String(cString: $0).split(separator: ":").map(String.init) } ?? []
-            var groups = enabled("AscensionFoliage14") ? ["foliage"] : []
+            var groups = (prefs.object(forKey: "AscensionFoliage14") as? Bool ?? false) ? ["foliage"] : []
             if mask != 0 { groups.append("scene" + String(mask)) }
             for group in groups {
                 let path = root.appendingPathComponent(group).path
@@ -348,7 +348,7 @@ struct LauncherView: View {
 
     @AppStorage("AscensionQuality20") private var sceneQuality = "balanced"
     @AppStorage("AscensionEdges20") private var edges = "temporal"
-    @AppStorage("AscensionFoliage14") private var foliage = true
+    @AppStorage("AscensionFoliage14") private var foliage = false
     @AppStorage("AscensionShadows14") private var shadows = true
     @AppStorage("AscensionWater14") private var water = true
     @AppStorage("AscensionHighlights20") private var highlights = "natural"
@@ -537,7 +537,7 @@ struct LauncherView: View {
                         }
                         Text("Balanced targets 30 FPS on TV and 40 FPS on ProMotion. Higher scales can reduce frame rate.").foregroundStyle(.secondary)
                     }
-                    Toggle("Extended vegetation distance", isOn: $foliage)
+                    Toggle("Extend existing vegetation distances", isOn: $foliage)
                     Toggle("Higher resolution shadows", isOn: $shadows)
                     Toggle("Enhanced water reflections", isOn: $water)
                     Picker("Edge smoothing", selection: $edges) {
