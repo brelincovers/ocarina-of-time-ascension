@@ -2,16 +2,22 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 1.4 · build 6
+## Ascension 1.5 · build 7
 
-This release keeps the 1.3 app identity, settings and save location. It brings over the December
-test build’s display timing and render-target recycling. Fullscreen output respects the panel’s
-native pixel dimensions in scaled Retina modes. Plain 30 and 60 fps playback on ProMotion
-uses host timing. Frame generation retains its existing hardware and aspect checks.
+This update combines Ascension’s Mac launcher and native MetalFX interpolation with
+nxnative at 87100a3e3. The full shader build uses translation chain 61b12039b76a.
+The build prepares GPU-specific pipelines from the title profile. Save paths,
+application identifiers and existing launcher choices remain unchanged.
 
-The v131072 profile adds 4,032 compatible prewarm entries from nxnative 87100a3e3.
-It keeps the original 16,687 entries and the matching 30f68cc57128 shader toolchain.
-The local installer builds from your own NUP. A different GPU can prepare different archives.
+Choose 30 fps for the default pace, 40 fps for a 120 Hz screen, or 60 fps when
+the GPU can keep up. The new render scale adjusts the scene independently of
+the display. Match Display keeps the taller camera and HUD on supported screens.
+The game’s PQ signal is converted to linear extended range for macOS HDR displays.
+
+Experimental MetalFX interpolation needs 30 fps, Original 16:9 and MetalFX scene
+reconstruction. It skips generated frames when depth, camera data, colour mapping
+or timing are unsuitable. Hardware support and scene complexity matter.
+No gameplay performance figure is implied by the offline pipeline count.
 
 ## Install Ocarina of Time Ascension on a Mac
 

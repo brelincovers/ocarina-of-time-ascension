@@ -12,6 +12,7 @@ static int g_fg_mode = -1;
 static int fg_on(void) {
     if (g_fg_mode >= 0) return g_fg_mode;
     const char *e = getenv("DM_FRAMEGEN"); int v = e && atoi(e) > 0;
+    if (!strcmp(DM_GAME_ID, "0400486024DEC000")) v = 0;   // Ascension uses scene-depth MetalFX on the classic queue.
     int sup = g_q4 != nil;
     [[NSUserDefaults standardUserDefaults] setBool:!sup forKey:@"dm.framegen.unsupported"];
     if (v && !sup) {

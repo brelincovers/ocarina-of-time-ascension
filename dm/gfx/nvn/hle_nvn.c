@@ -2768,6 +2768,16 @@ NVN(nvnQueueAcquireTexture, NVNqueueAcquireTextureResult, NVNqueue *q, NVNwindow
 static uint64_t g_prev[NVN_NFUNC];
 static FILE *g_tsv;
 __attribute__((weak)) void dm_session_events_end_crash_exit(int exit_code) { (void)exit_code; }
+// One genuine game frame at the NVN present boundary, independent of whether
+// the display later accepts it. The AppKit reader never touches g_frame.
+enum { FPS_SAMPLES = 120 };
+static _Atomic uint64_t g_fps_intervals[FPS_SAMPLES], g_fps_frames;
+uint64_t dm_fps_snapshot(uint64_t intervals[FPS_SAMPLES]) {
+    uint64_t n = atomic_load(&g_fps_frames);
+    for (unsigned i = 0; i < FPS_SAMPLES; i++) intervals[i] = atomic_load(&g_fps_intervals[i]);
+    return n;
+}
+
 static void dump_frame(void) {
     static int inited, nframes = 3, calls = 1;
     if (!inited) {
@@ -3840,6 +3850,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         uint64_t g0, g1; if (frame_rec() && mtl_gpu_span(f - 8, &g0, &g1)) { trow(f - 8, "@gpu_beg_ms", (g0 - g_t0_ns) / 1e6); trow(f - 8, "@gpu_end_ms", (g1 - g_t0_ns) / 1e6); }
         // How long the frame's first command buffer stood on the queue behind earlier work (a present's drawable wait among it)
         if (frame_rec()) { double q = mtl_gpu_queue_ms(f - 8); if (q >= 0) trow(f - 8, "@gpu_q_ms", q); } }
+    uint64_t fps_frame = atomic_load_explicit(&g_fps_frames, memory_order_relaxed);
+    atomic_store(&g_fps_intervals[fps_frame % FPS_SAMPLES], prev_in ? t0 - prev_in : 0);
+    atomic_store(&g_fps_frames, fps_frame + 1);
     prev_in = t0; prev_pass = ps; prev_draw = dr;
     dump_frame();
     if (g_frame % TWIN == 0) tsummary(g_frame);

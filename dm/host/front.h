@@ -1,6 +1,7 @@
 // Host front end (Mac: front_mac.m; iOS: dm/ios separately implements the same-named interface).
 #pragma once
 #include <stdlib.h>
+#include <stdint.h>
 // Metal reads HUD switches when the first device is made. Called before host preload and again after the launcher applies its settings; explicit environment values win.
 static inline void front_hud_env(void) {
     const char *e = getenv("DM_METAL_HUD");
@@ -13,13 +14,27 @@ static inline void front_hud_env(void) {
 void front_run(void (*guest)(void));
 // The CAMetalLayer the graphics backend presents frames to (NULL when there is no window)
 void *front_metal_layer(void);
+// Whether the Mac front end opened a BT.2020 PQ drawable. Zero on other front ends.
+int front_hdr_active(void);
+// The highest refresh rate of the window's screen in Hz, 0 = not known (Mac front_mac.m; none on iOS, whose screens run at multiples of 60 Hz). Any thread
 // The highest refresh rate of the screen the game is shown on in Hz, 0 = not known (front_mac.m: the window's screen; front_ios.m: the game view's screen, 60 in Low Power Mode). Any thread
 int front_screen_max_fps(void);
+// Optional frame-generation observer. Fresh predicted output target and observed
+// target-to-target interval, in CACurrentMediaTime seconds. Zero means unavailable;
+// a prediction is not evidence of presentation. Thread-safe, no drawable ownership.
+int front_framegen_timing(double *next_target, double *refresh_period);
+int front_framegen_timing_epoch(double *next_target, double *refresh_period, uint64_t *epoch);
 // The screen's native refresh rate before front_screen_match temporarily switched it to a lower fixed rate in fullscreen (front_mac.m; on iOS, same as front_screen_max_fps). Any thread
 int front_screen_capable_fps(void);
 // The pixel size of the display the game is shown on: on the Mac the window's screen in its current mode (the main display before the window is up) (a scaled Retina mode's pixels), an iPhone's or iPad's screen (nativeBounds).
 // Returns 0 and leaves w, h alone when not known (no front end: graphics unit tests). Any thread
 int front_display_pixels(int *w, int *h);
+// Mac game's actual unobscured content and Metal drawable, in backing pixels.
+// Unlike front_display_pixels these describe the window, not the display mode.
+// Published on AppKit's main thread; a consistent pair can be read on any thread.
+// Returns 0 before a valid view/drawable exists, leaving the outputs unchanged.
+int front_content_pixels(int *w, int *h);
+int front_drawable_pixels(int *w, int *h);
 // Whether the window's current screen mode supports variable refresh (Mac front_mac.m; none on iOS). Any thread
 int front_screen_variable_refresh(void);
 // Whether the window's current screen is a built-in display (Mac front_mac.m: CGDisplayIsBuiltin; 1 when unknown or on iOS). Any thread
@@ -32,8 +47,8 @@ int front_screen_settling(void);
 // Whether no part of the window is on screen (other windows over it, another Space; front_mac.m; none on iOS). Any thread
 int front_window_covered(void);
 // The shape of the picture the game presents (nvn_mtl.m present_now, present_shape: the layer's, not the crop's, w x h), called when its width / height changes: the front end
-// lays the picture out in that shape instead of 16:9, so a sized vi::CreateLayer fills its aspect and touches map onto the picture as drawn. Before the first call the picture
-// is 16:9. Called from the present thread; the front end switches to its main thread and does not block
+// lays the picture out in that shape instead of 16:9, so a profile with screen_aspect under DM_SCREEN_ASPECT (1920x1344) fills a 1.43:1 screen and touches map onto the picture
+// as drawn. Before the first call the picture is 16:9. Called from the present thread; the front end switches to its main thread and does not block
 void front_picture_shape(int w, int h);
 // HDR output (DM_HDR=1 or 2; nvn_mtl.m, HDR output). front_layer_hdr: the layer the present wants, 0 SDR (BGRA8Unorm in kCGColorSpaceSRGB, set when the layer is made and
 // whenever it leaves HDR, never left to the format's default or NULL), 1 HDR for both HDR routes (RGBA16Float, wantsExtendedDynamicRangeContent, kCGColorSpaceExtendedLinearSRGB

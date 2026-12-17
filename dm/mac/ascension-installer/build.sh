@@ -19,15 +19,15 @@ app="$stage/$name"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources"
 
-version=1.4
-app_build=6
+version=1.5
+app_build=7
 printf '{"version":"%s","build":"%s","revision":"%s"}\n' "$version" "$app_build" "$revision" > "$resources/Release.json"
 /bin/cp "$here/install.py" "$resources/"
 
 # Bundle only the committed build tools, this game profile, and its source dependencies.
 # Reading Git trees works in sparse checkouts and excludes local caches and app bundles.
 git -C "$repo" archive --format=tar --prefix=payload/ "$revision" -- \
-    LICENSE .gitignore scripts dm/.gitignore dm/gfx dm/host dm/ios dm/mac/Launcher.swift \
+    LICENSE .gitignore scripts dm/.gitignore dm/gfx dm/host dm/ios dm/mac/Launcher.swift dm/mac/LauncherSettings.swift dm/mac/LauncherRow.swift dm/mac/SaveSyncReport.swift \
     dm/mac/launcher.c dm/mac/min_os.mk dm/mac/pack_app.py dm/tools dm/third_party \
     dm/games/README.md dm/games/game.py dm/games/profile_guess.py dm/games/settings.py \
     dm/games/settings.tsv dm/games/0400486024DEC000 \

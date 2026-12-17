@@ -102,9 +102,8 @@ def launcher_sources():   # units the launcher compiles, and the headers those u
             host / 'session_events.c', host / 'session_events.h', host / 'lan_discovery.m', host / 'dm_lan_peers.h', host / 'net_socket.h']
 
 
-def swift_sources():   # the settings window, with shared settings and services
-    ios = HERE.parent / 'ios/Sources'
-    return [HERE / 'Launcher.swift', *(ios / name for name in ('LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift'))]
+def swift_sources():
+    return [HERE / n for n in ('Launcher.swift','LauncherSettings.swift','LauncherRow.swift','SaveSyncReport.swift')]
 
 
 def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the host's cloud-save / session-event code and LAN discovery, linked by swiftc with the settings window (no Swift main: -parse-as-library)
@@ -149,6 +148,88 @@ def make_icns(jpg, out):   # the icon at every size an .icns holds: the game's o
         run(['iconutil', '-c', 'icns', s, '-o', out])
 
 
+def settings_rules(listed):   # DMSettings: what the launcher accepts as each setting's saved choice (docs/frontends.md, Saved choices)
+    rules = []
+    for s in listed:
+        if s['kind'] == 'range': rules.append({'env': s['env'], 'min': float(s['min']), 'max': float(s['max'])})
+        elif s['kind'] == 'choice': rules.append({'env': s['env'], 'values': [o[0] for o in s['options']]})
+        elif s['kind'] == 'toggle': rules.append({'env': s['env'], 'values': [s.get('on', '1'), s.get('off', '0')]})
+    return rules
+
+
+RESONANCE_BUNDLE = 'org.nxnative.oot.resonance.fresh'
+ASCENSION_BUNDLE = 'org.nxnative.oot.ascension.rc'
+ASCENSION_PREFLIGHT_BUNDLE = 'org.nxnative.oot.ascension.preflight'
+ASCENSION_FINAL_BUNDLE = 'org.nxnative.oot.ascension.final'
+ASCENSION_FRAMEGEN_BUNDLE = 'org.nxnative.oot.ascension.framegen.hdr'
+ASCENSION_ASPECT_BUNDLE = 'org.nxnative.oot.ascension.framegen.aspect20261114'
+ASCENSION_LATEST_BUNDLE = 'org.nxnative.oot.ascension.framegen.latest20261115'   # Ascension on upstream 23790f8d: every Ascension launcher row, as the aspect build
+
+
+def launcher_settings(a):
+    data = json.loads(Path(a.settings).read_text(encoding='utf-8'))
+    if a.bundle_id in (RESONANCE_BUNDLE, ASCENSION_BUNDLE, ASCENSION_PREFLIGHT_BUNDLE, ASCENSION_FINAL_BUNDLE, ASCENSION_FRAMEGEN_BUNDLE, ASCENSION_ASPECT_BUNDLE, ASCENSION_LATEST_BUNDLE):
+        # Repackaging can use an already customized launcher.json as its input.
+        data['settings'] = [s for s in data['settings'] if s['env'] not in
+                            ('DM_HDR', 'DM_EXPERIMENTAL_HDR', 'DM_PRESENT_SHARPEN')]
+        defaults = {'DM_FPS_TARGET': '30', 'DM_OPMODE': '1', 'DM_FULLSCREEN': '1'}
+        for setting in data['settings']:
+            if setting['env'] in defaults:
+                setting['default'] = defaults[setting['env']]
+        data['settings'].insert(3, {'env': 'DM_EXPERIMENTAL_HDR', 'kind': 'toggle',
+            'section': 'Game', 'label': 'HDR', 'default': '1', 'level': 'basic', 'on': '1', 'off': '0',
+            'note': 'Docked mode uses HDR on supported displays. The game supplies HDR to the Metal display pipeline.'})
+        data['settings'].append({'env': 'DM_PRESENT_SHARPEN', 'kind': 'range',
+            'section': 'Game', 'label': 'Extra sharpening', 'default': '0',
+            'min': 0, 'max': 1, 'step': 0.05, 'needs': 'DM_EXPERIMENTAL_HDR=0',
+            'note': 'Applies to SDR presentation. The default adds no sharpening.'})
+    if a.bundle_id in (ASCENSION_BUNDLE, ASCENSION_PREFLIGHT_BUNDLE, ASCENSION_FINAL_BUNDLE, ASCENSION_FRAMEGEN_BUNDLE, ASCENSION_ASPECT_BUNDLE, ASCENSION_LATEST_BUNDLE):
+        data['settings'] = [s for s in data['settings'] if s['env'] not in
+                            ('DM_UPSCALER', 'DM_GFX_SCALE')]
+        data['settings'].insert(3, {'env': 'DM_GFX_SCALE', 'kind': 'choice',
+            'section': 'Game', 'label': 'Graphics quality', 'default': '0', 'level': 'basic',
+            'options': [['0', 'Quality'], ['1', 'Performance']],
+            'note': 'Independent of Docked or Handheld. Docked scene targets are 1920×1080 in Quality and 1536×864 in Performance. Applied at launch.'})
+        for setting in data['settings']:
+            if setting['env'] == 'DM_NVN_ENC_THREAD':
+                setting['default'] = '1'
+            if setting['env'] == 'DM_PRESENT_UPSCALE':
+                setting['label'] = 'Presentation upscaling'
+                setting.pop('needs', None)
+                setting['options'] = [['off', 'Standard'], ['metalfx', 'MetalFX Spatial']]
+    if a.bundle_id in (ASCENSION_FINAL_BUNDLE, ASCENSION_FRAMEGEN_BUNDLE, ASCENSION_ASPECT_BUNDLE, ASCENSION_LATEST_BUNDLE):
+        data['settings'] = [s for s in data['settings'] if s['env'] != 'DM_UPSCALER_SHARPNESS']
+        data['settings'].extend([
+            {'env': 'DM_UPSCALER', 'kind': 'choice', 'section': 'Game',
+             'label': 'Scene reconstruction', 'default': 'game', 'level': 'basic',
+             'options': [['game', 'Game’s own (NDSR)'], ['metalfx', 'MetalFX Spatial']],
+             'note': 'Applies to compatible scene passes. See Diagnostics for the effective scaler.'},
+            {'env': 'DM_UPSCALER_SHARPNESS', 'kind': 'range', 'section': 'Game',
+             'label': 'MetalFX reconstruction sharpness', 'default': '0.7',
+             'min': 0, 'max': 1, 'step': 0.05, 'needs': 'DM_UPSCALER=metalfx',
+             'note': 'Blends between the source and the reconstructed scene.'},
+        ])
+    if a.bundle_id in (ASCENSION_FRAMEGEN_BUNDLE, ASCENSION_ASPECT_BUNDLE, ASCENSION_LATEST_BUNDLE):
+        data['settings'] = [s for s in data['settings'] if s['env'] != 'DM_FRAMEGEN']
+        data['settings'].append({'env': 'DM_FRAMEGEN', 'kind': 'choice',
+            'section': 'Performance', 'label': 'Frame Generation (Experimental)',
+            'default': '0', 'level': 'basic', 'options': [['0', 'Off'], ['1', 'On']],
+            'note': 'Applied at launch. Requires MetalFX scene reconstruction, a validated colour path and measured display/GPU headroom. HDR uses the game’s own colour transform. Experimental; skips infeasible frames.'})
+    if a.bundle_id in (ASCENSION_ASPECT_BUNDLE, ASCENSION_LATEST_BUNDLE):
+        data['settings'] = [s for s in data['settings'] if s['env'] != 'DM_SCREEN_ASPECT']
+        data['settings'].append({'env': 'DM_SCREEN_ASPECT', 'kind': 'choice',
+            'section': 'Game', 'label': 'Aspect Ratio', 'default': '0', 'level': 'basic',
+            'options': [['0', 'Original 16:9'], ['auto', 'Match Display / Window']],
+            'note': 'Uses the unobscured game window at launch. Supported taller shapes show more above and below; target dimensions are rounded by the game. Unsupported shapes retain Original 16:9. Relaunch after resizing or switching displays to match the new shape. Frame Generation remains inactive at expanded aspect until its camera inputs are verified.'})
+    if a.bundle_id == ASCENSION_LATEST_BUNDLE:
+        for row in data['settings']:
+            if row['env'] == 'DM_FPS_TARGET':
+                row['note'] = '40 fps is for 120 Hz displays. Use 30 fps on a 60 Hz TV.'
+            if row['env'] == 'DM_RENDER_SCALE':
+                row['note'] = 'A fixed scale below 100% overrides dynamic resolution.'
+    return data
+
+
 def info_plist(a, minos, icon):
     # LSSupportsGameMode off: macOS's Game Mode holds the GPU at its lowest clock while it is busy (docs/reference/frame-rate.md, macOS Game Mode holds the GPU at its lowest clock)
     p = {'CFBundleName': a.name, 'CFBundleDisplayName': a.name, 'CFBundleIdentifier': a.bundle_id or f'org.nxnative.{a.title_id.lower()}',
@@ -160,20 +241,24 @@ def info_plist(a, minos, icon):
          'LSApplicationCategoryType': a.category or 'public.app-category.games', 'LSSupportsGameMode': False, 'DMTitleID': a.title_id.upper(), 'DMRomfsMarker': a.marker or '', 'DMLanguage': a.lang or 'en-US', 'DMSaveSyncChoice': 1,
          # the launcher's commands for a front end (launcher.c; docs/frontends.md): an app without the key starts the game whatever it is given, so a front end asks only an app that lists one
          'DMLauncherCommands': ['update-prewarm']}
+    if a.bundle_id == ASCENSION_LATEST_BUNDLE:
+        p.update(DMSaveSyncChoice=False, CFBundleShortVersionString='1.5', CFBundleVersion='7', LSSupportsGameMode=True, DMAscensionProfile='ascension')
+        p.pop('DMLauncherCommands', None)
     if icon: p['CFBundleIconFile'] = 'AppIcon'
-    if getattr(a, 'prewarm_upload_url', None) and Path(a.msl).name not in ('vk', 'gl'):
+    if a.bundle_id != ASCENSION_LATEST_BUNDLE and getattr(a, 'prewarm_upload_url', None) and Path(a.msl).name not in ('vk', 'gl'):
         p['DMPrewarmUploadURL'] = a.prewarm_upload_url
     if a.settings:
-        listed = json.loads(Path(a.settings).read_text(encoding='utf-8'))['settings']
+        listed = launcher_settings(a)['settings']
+        p['DMSettings'] = settings_rules(listed)
         lang = next((s['default'] for s in listed if s['env'] == 'DM_LANG'), None)
         if lang: p['DMLanguage'] = lang   # the Game language row's default: --lang, or the game's first language when it lacks that one (settings.py), with or without the window
     return p
 
 
-def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), short hash, +dirty with uncommitted changes to tracked files; falls back to .nxnative-commit in bundled GUI payloads
+def source_commit():   # DMCommit: the checkout that packed the app (scripts/bug_report.py reads it), full hash, +dirty with uncommitted changes to tracked files; falls back to .nxnative-commit in bundled GUI payloads
     repo = HERE.parent.parent
     try:
-        head = subprocess.run(['git', '-C', repo, 'rev-parse', '--short=12', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
+        head = subprocess.run(['git', '-C', repo, 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
         dirty = subprocess.run(['git', '-C', repo, 'status', '--porcelain', '--untracked-files=no'], capture_output=True, text=True, check=True).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         stamp = repo / '.nxnative-commit'
@@ -554,6 +639,9 @@ def pack(a):
                   'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
                             str(sdk), run(['xcrun', '--sdk', 'macosx', '--show-sdk-version']).strip(),
                             str(codesign), codesign.stat().st_mode, digest(codesign), minos]}
+        if a.bundle_id == ASCENSION_LATEST_BUNDLE and os.environ.get('ASCENSION_UPDATE_FROM'):
+            prior = Path(os.environ['ASCENSION_UPDATE_FROM']) / 'Contents'
+            inputs['previous_app'] = digest(prior / '_CodeSignature/CodeResources')
         key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         if out.is_dir() and isinstance(previous, dict) and previous.get('inputs') == key and isinstance(previous.get('app'), list):
             now = inventory(out)
@@ -595,7 +683,7 @@ def pack(a):
     if pairs: shutil.copyfile(pairs, dm / 'pso_pairs.tsv')   # the split's copy, for a profile without the table
     if fonts: copy(fonts, dm / 'font', False)
     if a.env_file: shutil.copyfile(a.env_file, dm / 'env.txt')
-    if a.settings: shutil.copyfile(a.settings, dm / 'launcher.json')
+    if a.settings: (dm / 'launcher.json').write_text(json.dumps(launcher_settings(a), ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     if a.control_nacp: shutil.copyfile(a.control_nacp, res / 'control.nacp')
     msl_name = a.msl_name or shader_lib.name_of(msl)
     old_app = out if out.is_dir() else None
@@ -656,6 +744,24 @@ def pack(a):
                                   [f'DM_PROGRAM={n}']))
         (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
     info = info_plist(a, minos, icon)
+    if a.bundle_id == ASCENSION_LATEST_BUNDLE:
+        if a.title_id.upper() != '0400486024DEC000':
+            raise SystemExit('Ascension requires its matching title ID')
+        reference = os.environ.get('ASCENSION_UPDATE_FROM')
+        if reference:
+            # Check the actual signed bundle identities before signing replacements.
+            old = Path(reference) / 'Contents'
+            def read_ids(contents):
+                return {b.name: plistlib.loads((b / 'Contents/Info.plist').read_bytes())['CFBundleIdentifier']
+                        for b in (contents / 'PlugIns').glob('*.bundle')}
+            original = plistlib.loads((old / 'Info.plist').read_bytes())
+            if any(info[k] != original[k] for k in ('CFBundleIdentifier', 'DMTitleID')) or read_ids(old) != read_ids(c):
+                raise SystemExit('Ascension update stopped because the application or data bundle IDs changed')
+            if original.get('CFBundleIconName') == original.get('CFBundleIconFile') == 'Ocarina of Time':
+                for filename in ('Assets.car', 'Ocarina of Time.icns'):
+                    shutil.copyfile(old / 'Resources' / filename, res / filename)
+                (res / 'AppIcon.icns').unlink(missing_ok=True)
+                info.update(CFBundleIconName='Ocarina of Time', CFBundleIconFile='Ocarina of Time')
     info['DMModuleFiles'] = [p.name for p in mods]
     if nso_syms.audio_input_capable(mods + [module for program in programs for module in program[4]]):
         info['NSMicrophoneUsageDescription'] = f'{a.name} uses the microphone for in-game audio input.'

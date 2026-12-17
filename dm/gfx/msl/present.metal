@@ -128,3 +128,31 @@ fragment float4 fs_pq_linear(V in [[stage_in]], texture2d<float> t [[texture(0)]
 fragment float4 fs_pq_to_sdr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
     return float4(srgb_oetf(saturate(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x))), 1);
 }
+
+static float3 srgb_to_linear(float3 color) {
+    return select(pow(max((color + 0.055f) / 1.055f, 0.0f), 2.4f), color / 12.92f, color <= 0.04045f);
+}
+
+static float3 linear_to_srgb(float3 color) {
+    return select(1.055f * pow(max(color, 0.0f), 1.0f / 2.4f) - 0.055f, color * 12.92f, color <= 0.0031308f);
+}
+
+constant float detail_strength [[function_constant(0)]];
+
+// Bounded detail filter, applied to the SDR presentation in linear light.
+// Every tap clamps to the active crop so padding cannot create an outline.
+fragment float4 fs_detail(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+    float2 uv = clamp(in.uv * c.rect.zw + c.rect.xy, c.edge.xy, c.edge.zw);
+    float2 texel = 1.0f / float2(t.get_width(), t.get_height());
+    float2 dx = float2(texel.x, 0.0f), dy = float2(0.0f, texel.y);
+    float4 pixel = src_sample(in, t, s, c);
+    float3 center = srgb_to_linear(pixel.rgb);
+    float3 average = (srgb_to_linear(t.sample(s, clamp(uv + dx, c.edge.xy, c.edge.zw)).rgb) +
+                      srgb_to_linear(t.sample(s, clamp(uv - dx, c.edge.xy, c.edge.zw)).rgb) +
+                      srgb_to_linear(t.sample(s, clamp(uv + dy, c.edge.xy, c.edge.zw)).rgb) +
+                      srgb_to_linear(t.sample(s, clamp(uv - dy, c.edge.xy, c.edge.zw)).rgb)) * 0.25f;
+    float3 detail = center - average;
+    float peak = max(max(abs(detail.r), abs(detail.g)), abs(detail.b));
+    float3 correction = clamp(detail * detail_strength, -0.05f, 0.05f) * smoothstep(0.007f, 0.027f, peak);
+    return float4(linear_to_srgb(clamp(center + correction, 0.0f, 1.0f)), 1.0f);
+}

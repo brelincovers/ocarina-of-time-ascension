@@ -16,7 +16,12 @@ extern int dm_focus_now(void);
 extern int front_hdr_active(void);
 #include "nvn_fg_policy.h"
 extern int front_framegen_timing(double *, double *);
-extern int front_framegen_timing_epoch(double *, double *, uint64_t *);
+// A headless host has no display cadence and must never schedule interpolation.
+__attribute__((weak,noinline)) int front_framegen_timing_epoch(double *next, double *interval, uint64_t *epoch) {
+    *next = *interval = 0;
+    *epoch = 0;
+    return 0;
+}
 static _Atomic uint64_t g_fg_presented, g_fg_accepted, g_fg_budget_skips;
 static _Atomic uint64_t g_fg_present_ns, g_fg_interval_ns;
 static _Atomic int g_fg_queue_depth;
@@ -36,11 +41,11 @@ static void fg_finish(uint64_t id, dm_fg_outcome outcome) {
     if (dm_fg_finish_once(&g_fg_attempts[id % 128], id, outcome)) atomic_fetch_add(&g_fg_outcomes[outcome], 1);
 }
 uint64_t mtl_generated_frame_count(void) { return atomic_load(&g_fg_presented); }
-static _Atomic int g_fg_mode = -1;   // -1 unread, 0 off, 1 on
+static _Atomic int g_asc_fg_mode = -1;   // -1 unread, 0 off, 1 on
 const char *mtl_framegen_status(void) {
-    if (atomic_load(&g_fg_mode) < 0) return "Awaiting renderer";
+    if (atomic_load(&g_asc_fg_mode) < 0) return "Awaiting renderer";
     if (atomic_load(&g_fg_fallback) == 101) return "Inactive: expanded aspect camera metadata not verified";
-    if (!atomic_load(&g_fg_mode)) return "Off or unavailable; see requested setting and log";
+    if (!atomic_load(&g_asc_fg_mode)) return "Off or unavailable; see requested setting and log";
     switch (atomic_load(&g_fg_fallback)) {
         case DM_FG_NO_CAPABILITY: return "Inactive: requires a 30 FPS target";
         case DM_FG_NO_CADENCE: return "Inactive: waiting for display timing";
@@ -52,7 +57,7 @@ const char *mtl_framegen_status(void) {
         default: return "Eligible; activity requires actual generated presentations";
     }
 }
-static int fg_on(void); static void fg_cam_note(const float *c); static void fg_depth_note(MTL4RenderPassDescriptor *pd);
+static int asc_fg_on(void); static void fg_cam_note(const float *c); static void fg_depth_note(MTL4RenderPassDescriptor *pd);
 static void fg_shown(int gen, double tt, double tin);
 static void fg_hdr_note(const char *key, int geometry_ok, int flip);
 #elif FG_PART == 1
@@ -79,8 +84,8 @@ static struct {
     _Atomic uint64_t made, resets, nocam, nodepth, busy, late, behind, settling;
 } FG;
 static const char *g_fg_shot_dir; static long g_fg_shot_a = -1, g_fg_shot_b = -1;
-static int fg_on(void) {
-    if (g_fg_mode >= 0) return g_fg_mode;
+static int asc_fg_on(void) {
+    if (g_asc_fg_mode >= 0) return g_asc_fg_mode;
     const char *e = getenv("DM_FRAMEGEN"), *x; int v = e && atoi(e) > 0; g_fg_seen = e != NULL;
     if ((x = getenv("DM_FRAMEGEN_VIEW"))) g_fg_view = atoi(x);
     if ((x = getenv("DM_FRAMEGEN_FLIP"))) g_fg_flip = atoi(x);
@@ -98,7 +103,7 @@ static int fg_on(void) {
     }
     if (v && !(g_q4 && [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:g_dev])) { MLOG("[RED] frame generation (DM_FRAMEGEN): this GPU has no Metal 4 MetalFX frame interpolator; frames are shown as the game draws them"); v = 0; }
     if (v && (strcmp(DM_GAME_ID, "0400486024DEC000") ||
-              strcmp(dm_main_build(), "e0f3ccfaf50065ae4ea01eb5aeb13b1a"))) v = 0;
+              !dm_main_build() || strcmp(dm_main_build(), "e0f3ccfaf50065ae4ea01eb5aeb13b1a"))) v = 0;
     if (v && g_dm_present_link) {
         MLOG("frame generation inactive: classic presentation is required");
         v = 0;
@@ -108,11 +113,11 @@ static int fg_on(void) {
                 "pause while late %d, view %d, flip %d, stages up to %d", g_fg_pause, g_fg_view, g_fg_flip, g_fg_upto);
     else if (g_fg_seen) MLOG("frame generation %s: the shown-frame statistics are still logged, for comparison",
                               e && atoi(e) > 0 ? "requested On but inactive" : "off (DM_FRAMEGEN=0)");
-    return g_fg_mode = v;
+    return g_asc_fg_mode = v;
 }
 // The camera block as the game binds it (encode_args_): the scene camera's binding has far plane 25000; the environment probe's (far 10000, one cube face a frame) is not taken
 static void fg_cam_note(const float *c) {
-    if (!fg_on()) return;
+    if (!asc_fg_on()) return;
     if (!c) { FG.cam_frame=-1; return; } // the currently bound camera cannot be read safely
     if (isfinite(c[57]) && c[57]>0 && c[57]<=20000.0f) return; // a readable environment-probe camera is not the scene camera
     FG.cam_frame=-1; // a later malformed scene binding must not leave an earlier camera valid this frame
@@ -125,7 +130,7 @@ static void fg_cam_note(const float *c) {
 // Each render pass (td_note): the last few D32F depth attachments, newest first. The scene depth is the newest of them that holds the scene being upscaled
 // (fg_frame); with dynamic resolution the scene is narrower than a shadow map, so "the last large one" is not it
 static void fg_depth_note(MTL4RenderPassDescriptor *pd) {
-    if (!g_fg_mode || !pd || !fg_on()) return;
+    if (!g_asc_fg_mode || !pd || !asc_fg_on()) return;
     id<MTLTexture> d = pd.depthAttachment.texture;
     if (!d || d.pixelFormat != MTLPixelFormatDepth32Float || d.textureType != MTLTextureType2D) return;
     long frame=(long)atomic_load(&g_cur_frame);
@@ -147,7 +152,7 @@ static void fg_mul4(const double a[16], const double b[16], double r[16]) { for 
 // Capture only the known terminal HDR pass, including the bound canvas and
 // immutable matrix of this frame. Unknown postprocessing retains the real picture.
 static void fg_hdr_note(const char *key, int geometry_ok, int flip) {
-    if (g_fg_mode <= 0 || !FG.match_cv || !R.has_rt || !R.rt.n || !R.rt.color[0]) return;
+    if (g_asc_fg_mode <= 0 || !FG.match_cv || !R.has_rt || !R.rt.n || !R.rt.color[0]) return;
     uint64_t target = R.rt.color[0]->serial;
     if (strncmp(key, "a4200b53be47212c", 16)) {
         if (FG.hdr_matched && target == FG.hdr_target) FG.hdr_matched = 0;
@@ -272,7 +277,7 @@ static void fg_barrier(void) {   // as up_mfx_encode: MetalFX opens encoders of 
 }
 // After the game's upscale of this frame (up_mfx_encode): color = the scene, linear RGBA16F (the scaler's input), out = the canvas the upscaled scene was just drawn into
 static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTexture> out, const NVNcopyRegion *orr, NSUInteger cw, NSUInteger ch) {
-    if (!fg_on()) return;
+    if (!asc_fg_on()) return;
     if (FG.gen_ready) { fg_finish(FG.attempt, DM_FG_REJECTED_UNAVAILABLE); FG.gen_ready = 0; }
     if (dm_focus_now() != 1) { FG.prev_ok = FG.warm = 0; return; }
     FG.hdr_matched = 0;
@@ -383,7 +388,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         p[16] = cw; p[17] = ch; p[18] = 1.0f / cw; p[19] = 1.0f / ch;
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         rp.colorAttachments[0].texture = FG.mv; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
+        id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
         [en setArgumentTable:FG.margs atStages:MTLRenderStageFragment];
         [FG.margs setTexture:FG.d[cur].gpuResourceID atIndex:0]; [FG.margs setTexture:FG.d[prev].gpuResourceID atIndex:1]; [FG.margs setAddress:pb.gpuAddress + po atIndex:0];
         [en setViewport:(MTLViewport){0, 0, cw, ch, 0, 1}]; [en setScissorRect:(MTLScissorRect){0, 0, cw, ch}];
@@ -419,7 +424,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
 // At the present (present_enqueue, the game's thread): the generated frame's window picture into a ring texture of the host's, in a command buffer of its own committed
 // behind the frame's work. Returns the texture's serial (0 = no generated frame for this present) and its ring slot
 static uint64_t fg_compose(const tex_t *t, const int crop[4], int *slot) {
-    if (g_fg_mode <= 0 || !FG.gen_ready) return 0;
+    if (g_asc_fg_mode <= 0 || !FG.gen_ready) return 0;
     FG.gen_ready = 0;
     #define FG_REJECT(why) do { fg_finish(FG.attempt, why); return 0; } while (0)
     if (g_dm_present_link) { static int once; if (!once++) MLOG("[RED] frame generation (scratch build): DM_PRESENT_LINK is not 0, generated frames are not shown (it paces on the present thread only)"); FG_REJECT(DM_FG_REJECTED_UNAVAILABLE); }
@@ -492,7 +497,7 @@ static uint64_t fg_compose(const tex_t *t, const int crop[4], int *slot) {
         if (FG.slot[k].composition_done < attempt) FG.slot[k].composition_done = attempt;
         pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }];
-    pthread_mutex_t *commit_mu = res_submit_mutex();
+    pthread_mutex_t *commit_mu = &g_res_commit_mu;
     pthread_mutex_lock(commit_mu); [g_q4 commit:&cb count:1 options:opts]; pthread_mutex_unlock(commit_mu);
     *slot = k;
     #undef FG_REJECT
@@ -541,7 +546,7 @@ static void fg_shown(int gen, double tt, double tin) {
         int over = 0; for (int i = 0; i < n; i++) over += iv[i] > 25.0;
         MLOG("frame generation %s: 600 shown frames at %.1f a second, %d generated; interval between shown frames p50 %.2f ms, p95 %.2f, max %.2f, over 25 ms %d; game enqueue to screen (not input latency; -1 unavailable) p50 %.1f ms, p95 %.1f; "
              "interpolations %llu, history restarts %llu, no camera %llu, no depth %llu, ring slot busy %llu; generated frames not shown: late %llu, queue behind %llu, settling %llu",
-             g_fg_mode > 0 ? "on" : "off", 600.0 / (last - first), ngen, iv[299], iv[569], iv[599], over, nl ? lat[nl / 2] : -1.0, nl ? lat[nl * 95 / 100] : -1.0,
+             g_asc_fg_mode > 0 ? "on" : "off", 600.0 / (last - first), ngen, iv[299], iv[569], iv[599], over, nl ? lat[nl / 2] : -1.0, nl ? lat[nl * 95 / 100] : -1.0,
              (unsigned long long)FG.made, (unsigned long long)FG.resets, (unsigned long long)FG.nocam, (unsigned long long)FG.nodepth, (unsigned long long)FG.busy,
              (unsigned long long)FG.late, (unsigned long long)FG.behind, (unsigned long long)FG.settling);
         MLOG("frame generation totals: %llu early skips, %llu submitted, %llu presented",
@@ -570,9 +575,9 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     id<MTLTexture> src = tex_mtl(t);
     if (!src || dm_focus_now() != 1 || atomic_load(&g_gpu_lost)) return 0;
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
-    if (!layer || (layer.pixelFormat != MTLPixelFormatBGRA8Unorm && layer.pixelFormat != MTLPixelFormatBGR10A2Unorm)) return 0;
-    if ((layer.pixelFormat == MTLPixelFormatBGR10A2Unorm) != (src.pixelFormat == MTLPixelFormatRGB10A2Unorm)) return 0;
-    present_pipeline(layer.pixelFormat, src.pixelFormat);
+    if (!layer || (layer.pixelFormat != MTLPixelFormatBGRA8Unorm && layer.pixelFormat != MTLPixelFormatRGBA16Float)) return 0;
+    if ((layer.pixelFormat == MTLPixelFormatRGBA16Float) != (src.pixelFormat == MTLPixelFormatRGB10A2Unorm)) return 0;
+    present_pipeline(layer.pixelFormat, present_route(src.pixelFormat, layer.pixelFormat));
     uint64_t seq = ++g_fg_pseq; int i = (int)(seq & 1);
     if (!g_fg_palloc[i]) { g_fg_palloc[i] = [g_dev newCommandAllocator]; g_fg_pcb[i] = [g_dev newCommandBuffer]; g_fg_puv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
         if (!g_fg_palloc[i] || !g_fg_pcb[i] || !g_fg_puv[i]) { g_fg_palloc[i] = nil; return 0; }

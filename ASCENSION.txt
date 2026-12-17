@@ -1,7 +1,7 @@
 OCARINA OF TIME (ASCENSION)
 ==========================
 
-Release 1.4 | Apple silicon Mac | macOS 26.6 or later
+Release 1.5 | Apple silicon Mac | macOS 26.6 or later
 
 Ascension is a macOS build of Ocarina of Time for Switch 2, based on
 nxnative. It includes a pre-launch settings window, native HDR10 on
@@ -16,7 +16,7 @@ INSTALL
 2. Set up Homebrew tools once: brew install python zstd glslang
    Use Apple silicon Python 3.14 or later.
 3. Download Ascension-Installer.zip from the README on the
-   ascension-1.4-public branch. Unzip it and open Ascension Installer.app.
+   ascension-1.5-public branch. Unzip it and open Ascension Installer.app.
 4. Select your complete OOT Switch 2 NUP, choose a folder, and click
    Build & Install. The supported title is 0400486024DEC000, update v131072.
 
@@ -27,12 +27,12 @@ builds the game locally using your NUP. The ZIP includes the installer
 and build tools. A compatible Ascension update keeps existing saves
 and settings in their normal locations.
 
-VERIFICATION
-------------
-The installer was signed, checked against a v131072 NUP, and tested
-for first install and in-place replacement with signed test bundles.
-A complete first build through Metal shader compilation is pending
-verification with the required Xcode Metal Toolchain.
+PLAYBACK
+--------
+40 fps is intended for 120 Hz displays. At 60 Hz, start with 30 fps.
+The experimental frame generator works with MetalFX scene reconstruction
+at 30 fps and Original 16:9. Match Display keeps the taller game view.
+The offline pipeline archive is specific to the selected Apple GPU.
 
 Installer source and setup: dm/mac/ascension-installer/README.md
 Upstream project: https://github.com/seedds/nxnative

@@ -18,7 +18,7 @@ spec.loader.exec_module(patch)
 
 class Context:
     def __init__(self):
-        keys = dict.fromkeys(tuple(k for k, _, _ in patch.SCREEN_SHAPE_SITES) + patch.SCREEN_FADE_DEPENDENCIES)
+        keys = dict.fromkeys(patch.screen_shape_functions)
         self.others = {key: 0x100000 + i * 0x20000 for i, key in enumerate(keys)}
         self.original = {self.others[k] + off: bytes.fromhex(hx) for k, off, hx in patch.SCREEN_SHAPE_SITES}
         self.state = 0x5000000
@@ -144,11 +144,11 @@ def run_fade_guard(names, pane_index, null_name=None):
 
 
 class ScreenShapeTests(unittest.TestCase):
-    def test_complete_patch_emits_sixteen_unique_sites_and_capability(self):
+    def test_complete_patch_emits_nineteen_unique_sites_and_capability(self):
         c = Context()
         self.assertTrue(patch.screen_shape(c))
-        self.assertEqual(len(c.writes), 16)
-        self.assertEqual(len({w[0] for w in c.writes}), 16)
+        self.assertEqual(len(c.writes), 19)
+        self.assertEqual(len({w[0] for w in c.writes}), 19)
         self.assertEqual(c.capabilities, {'SCREEN_ASPECT'})
 
     def test_each_missing_function_leaves_all_aspect_code_unwritten(self):
@@ -205,15 +205,14 @@ class ScreenShapeTests(unittest.TestCase):
         self.assertFalse(run_fade_guard(names, 3))
 
     @unittest.skipUnless(os.environ.get('ASCENSION_TEST_MAIN_NSO'), 'optional private original NSO not supplied')
-    def test_original_game_identity_fingerprints_and_sixteen_site_bytes(self):
+    def test_original_game_identity_fingerprints_and_nineteen_site_bytes(self):
         import nso
         import nso_match
         m = nso.read(os.environ['ASCENSION_TEST_MAIN_NSO'])
         self.assertEqual(m.build_id[:16].hex(), 'e0f3ccfaf50065ae4ea01eb5aeb13b1a')
         image = nso_match.Image(m.image, m.text_end)
-        rule = patch.MATCH_FRAME_STEP['main'][0]
-        image.locate(rule['size'], rule['fingerprints'])
-        found = {k: image.locate(v['size'], v['fingerprints']) for k, v in rule['others'].items()}
+        found = patch._locate_screen_shape(image)
+        self.assertIsNotNone(found)
         for key, off, hx in patch.SCREEN_SHAPE_SITES:
             with self.subTest(key=key, offset=off):
                 self.assertEqual(m.image[found[key] + off:found[key] + off + 4].hex(), hx)

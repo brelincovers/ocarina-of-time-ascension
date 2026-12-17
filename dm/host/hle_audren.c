@@ -33,7 +33,17 @@ void dm_pcmout_wait(void *k, int ms);
 
 // P_SIZE: bytes of the game's AudioRendererParameter copied before the two fields are changed. SDK 16's struct is 0x38 bytes; SDK 8's (Link's Awakening) has one more word,
 // its revision at +0x38: copying only 0x38 left the revision uninitialized and the SDK rejected it (CheckValidRevision, Result 0x499). The SDK reads only its own size of the copy
-enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, WORK_PAGE = 0x1000, FRAME_MAX = 1024, NBUF = 4 };
+enum { P_DEVICE = 0x2c, P_MODE = 0x30, P_SIZE = 0x40, WORK_PAGE = 0x1000, FRAME_MAX = 1024, NBUF = 4, OUTPUT_MAX_CH = 6 };
+// Phase 2 experiment, disabled by default. The same opt-in gates AudioOut's
+// hardware-validated 5.1 route; if the device rejects 5.1, AudioOut retains
+// its existing stereo downmix. This is NOT automatic device detection.
+static int audren_output_channels(void) {
+#if !TARGET_OS_IPHONE
+    const char *v = getenv("DM_AUDIO_51");
+    if (v && !strcmp(v, "1")) return 6;
+#endif
+    return 2;
+}
 static void *gsym(const char *n) { void *p = guest_sym(n); if (!p) die("audren: missing SDK symbol %s", n); return p; }
 static void cpu_manual(uint8_t *dst, const uint8_t *src) { memcpy(dst, src, P_SIZE); *(int32_t *)(dst + P_DEVICE) = 1; *(int32_t *)(dst + P_MODE) = 1; }
 
@@ -112,6 +122,7 @@ typedef struct {
     _Atomic int open;
     int manual;                              // opened explicitly as CPU + manual (device 1, mode 1): driven by the game, no host render thread, capture or event clearing
     void *render_tt;                         // the render thread (ThreadType from dm_guest_thread_spawn): Close joins it before the SDK tears the renderer down
+    int output_ch;
     int16_t frame[FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; int frame_n;   // the latest frame (six channels plus their stereo fold)
     _Atomic uint64_t frames, nonsilent, updates, renders;
     uint64_t last_r; int updated;            // for DM_AUDREN_TRACE: render count at the last update
@@ -119,8 +130,8 @@ typedef struct {
     // and wakes render_main out of its paced wait on Close. Take with dm_host_lock so a woken guest thread waiting for it counts as blocked.
     pthread_mutex_t mu; pthread_cond_t cv;
     int sink_logged;
-    int32_t up_buf[DM_AUDIO_SINK_CHANNELS * (15 + FRAME_MAX)]; uint32_t up_pos;   // up_3_2's last samples and position
-    int16_t pcm[NBUF][FRAME_MAX * DM_AUDIO_SINK_CHANNELS]; aout_buf bufs[NBUF];   // the blocks its output plays from (six channels plus their stereo fold): AudioOut queues only the pointer and copies the samples when the sound card asks (issue #1336)
+    int32_t up_buf[OUTPUT_MAX_CH * (15 + FRAME_MAX)]; uint32_t up_pos;   // per-channel up_3_2 history
+    int16_t pcm[NBUF][FRAME_MAX * OUTPUT_MAX_CH]; aout_buf bufs[NBUF];   // AudioOut copies these only when the sound card asks (issue #1336)
 } ar_t;
 static ar_t g_ar[AR_MAX];
 static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots' handle and sys fields
@@ -200,7 +211,7 @@ static void render_rt_end(void) {
 static void render_main(void *arg) {
     ar_t *a = arg; t_ar = a;
     void (*exec)(void *, void *) = gsym("_ZN2nn5audio29ExecuteAudioRendererRenderingENS0_19AudioRendererHandleE");
-    void *out = dm_pcmout_open_sink();
+    void *out = dm_pcmout_open(a->output_ch == 6 ? 6 : 2);
     aout_buf *free_list[NBUF]; int nfree = NBUF;
     for (int i = 0; i < NBUF; i++) { a->bufs[i] = (aout_buf){.ptr = a->pcm[i], .cap = sizeof a->pcm[i], .size = 0}; free_list[i] = &a->bufs[i]; }
     dm_pcmout_start(out);
@@ -250,7 +261,7 @@ static void render_main(void *arg) {
         pthread_mutex_unlock(&g_ar_pause_mu);
         int n = got ? got : 240;
         aout_buf *b = free_list[--nfree];
-        size_t bytes = (size_t)n * DM_AUDIO_SINK_CHANNELS * sizeof(int16_t);
+        size_t bytes = (size_t)n * a->output_ch * sizeof(int16_t);
         if (got) memcpy(b->ptr, a->frame, bytes); else memset(b->ptr, 0, bytes);
         b->size = bytes;
         if (!dm_pcmout_append(out, b)) free_list[nfree++] = b;
@@ -349,6 +360,7 @@ static Result ar_open(void **handle, void *ev, const uint8_t *param, void *work,
     for (int i = 0; i < AR_MAX && !a; i++) if (!g_ar[i].handle[0]) a = &g_ar[i];
     if (a) {   // the slot's old contents are of a closed renderer, whose thread has ended; memset leaves no lock held
         memset(a, 0, sizeof *a);
+        a->output_ch = audren_output_channels();
         pthread_mutex_init(&a->mu, NULL); pthread_cond_init(&a->cv, NULL);
         a->handle[0] = handle[0]; a->handle[1] = handle[1];
         a->ev = (!manual && ev) ? (sev ? sev : ev) : NULL;
@@ -430,7 +442,7 @@ static int cmd_walks(const uint8_t *cl, uint32_t ncmd, const uint8_t *end) {
 // A renderer at 32 kHz (DRAGON QUEST VII Reimagined: 160 samples per 5 ms frame) has its DeviceSink upsampled to the output's 48 kHz by the SDK's upsampler, which AudioRenderSystem::
 //   SetUpRenderResourceSet allocates only for the DSP (SDK 19: sdk+0x21eb6c, sample rate 0x7d00 and rendering device +0x48 == 0). With the host's CPU rendering there is no
 //   UpsamplerManager, and the sink's command generation (GenerateSinkCommands, sdk+0x225a80) called Allocate on null and crashed in its mutex. The takeover below answers "no upsampler"
-//   for a null manager (the generator then skips the upsample command, sdk+0x225b40), and the host upsamples the stereo downmix 3:2 itself: a windowed sinc (Blackman, 16 taps, cutoff 0.9 of
+//   for a null manager (the generator then skips the upsample command, sdk+0x225b40), and the host upsamples the interleaved output 3:2 itself: a windowed sinc (Blackman, 16 taps, cutoff 0.9 of
 //   the input's Nyquist) in three phases, evaluated 8 input samples late so every tap is known, with the last 15 samples kept across frames
 HLE_FORCE("_ZN2nn5audio6server16UpsamplerManager8AllocateEv", "upsampler for a DeviceSink below 48 kHz: none with CPU rendering (no manager), the host resamples its output",
           void *, h_up_Allocate, void *mgr) {
@@ -438,7 +450,7 @@ HLE_FORCE("_ZN2nn5audio6server16UpsamplerManager8AllocateEv", "upsampler for a D
     return mgr ? orig(mgr) : NULL;
 }
 enum { RS_T = 16 };
-static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int nch) {   // nch interleaved channels
+static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int channels) {
     static float h[3][RS_T]; int32_t *buf = a->up_buf; uint32_t pos = a->up_pos;   // pos: the next output's position in thirds of an input sample, from the frame start
     if (!h[0][RS_T / 2 - 1]) {
         for (int p = 0; p < 3; p++) {
@@ -451,18 +463,19 @@ static uint32_t up_3_2(ar_t *a, const int32_t *in, uint32_t n, int32_t *out, int
             for (int k = 0; k < RS_T; k++) h[p][k] = (float)(w[k] / sum);
         }
     }
-    memcpy(buf + nch * (RS_T - 1), in, (size_t)n * nch * 4);   // the frame after the last RS_T - 1 samples of the one before (copied first: out may be in)
+    // Copy first, since a caller may render in-place (in == out).
+    memcpy(buf + channels * (RS_T - 1), in, (size_t)n * channels * sizeof *buf);
     uint32_t m = 0;
     for (; pos < 3 * n; pos += 2, m++) {
-        const int32_t *x = buf + nch * (pos / 3); const float *c = h[pos % 3];
-        for (int j = 0; j < nch; j++) {
-            float v = 0;
-            for (int k = 0; k < RS_T; k++) v += c[k] * (float)x[nch * k + j];
-            out[nch * m + j] = (int32_t)lrintf(v);
+        const int32_t *x = buf + channels * (pos / 3); const float *c = h[pos % 3];
+        for (int channel = 0; channel < channels; channel++) {
+            float value = 0;
+            for (int k = 0; k < RS_T; k++) value += c[k] * (float)x[channels * k + channel];
+            out[channels * m + channel] = (int32_t)lrintf(value);
         }
     }
     a->up_pos = pos - 3 * n;
-    memmove(buf, buf + nch * n, (RS_T - 1) * nch * 4);
+    memmove(buf, buf + channels * n, (RS_T - 1) * channels * sizeof *buf);
     return m;
 }
 static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // six sink channels, then the stereo fold, per sample
@@ -529,23 +542,27 @@ static int capture(ar_t *a, const uint8_t *cl, size_t len, int16_t *dst) {   // 
             // Input buffers: the mix buffers the DeviceSink inputs name, at the renderer's rate (with CPU rendering the SDK makes no upsampler, below)
             const int32_t *ch[6]; uint32_t k = nin > 6 ? 6 : nin;
             for (uint32_t j = 0; j < k; j++) ch[j] = mix + (size_t)in[j] * samples;
-            // Channel order front-left front-right center LFE back-left back-right; 6 → 2 with the system default downmix coefficients (front 1.0, center 0.707, LFE 0.251, back 0.707, Q15)
+            // Nintendo DeviceSink channel order: FL FR C LFE BL BR.
+            // The default remains exactly the historical 6→2 downmix. The
+            // opt-in six-channel path does not combine any distinct channels.
             enum { CF = 32768, CC = 23167, CL = 8224, CB = 23167 };
-            static int32_t st[FRAME_MAX * DM_AUDIO_SINK_CHANNELS];   // capture runs under g_render_mu
+            int channels = a->output_ch == 6 ? 6 : 2;
+            static int32_t st[FRAME_MAX * OUTPUT_MAX_CH];   // serialized by g_render_mu
             for (uint32_t s = 0; s < samples; s++) {
-                int32_t *f = st + DM_AUDIO_SINK_CHANNELS * s;
-                if (k >= 6) for (uint32_t j = 0; j < 6; j++) f[j] = ch[j][s];
-                else { f[0] = ch[0][s]; f[1] = k > 1 ? ch[1][s] : ch[0][s]; for (uint32_t j = 2; j < 6; j++) f[j] = 0; }
-                // Keep the existing stereo operation order, including the 32 kHz resampler: mix before resampling and clamp last.
-                // Folding the clamped surround samples after an HDMI -> stereo switch loses cancellation between channels.
-                if (k >= 6) { int64_t c = (int64_t)ch[2][s] * CC + (int64_t)ch[3][s] * CL;
-                              f[6] = (int32_t)(((int64_t)ch[0][s] * CF + c + (int64_t)ch[4][s] * CB) >> 15);
-                              f[7] = (int32_t)(((int64_t)ch[1][s] * CF + c + (int64_t)ch[5][s] * CB) >> 15); }
-                else { f[6] = f[0]; f[7] = f[1]; }
+                if (channels == 6) {
+                    for (int j = 0; j < 6; j++)
+                        st[6 * s + j] = j < (int)k ? ch[j][s] : (k == 1 && j == 1 ? ch[0][s] : 0);
+                } else {
+                    int32_t l, r;
+                    if (k >= 6) { int64_t c = (int64_t)ch[2][s] * CC + (int64_t)ch[3][s] * CL;
+                                  l = (int32_t)(((int64_t)ch[0][s] * CF + c + (int64_t)ch[4][s] * CB) >> 15); r = (int32_t)(((int64_t)ch[1][s] * CF + c + (int64_t)ch[5][s] * CB) >> 15); }
+                    else { l = ch[0][s]; r = k > 1 ? ch[1][s] : l; }
+                    st[2 * s] = l; st[2 * s + 1] = r;
+                }
             }
-            uint32_t nout = rate == 48000 ? samples : up_3_2(a, st, samples, st, DM_AUDIO_SINK_CHANNELS);
+            uint32_t nout = rate == 48000 ? samples : up_3_2(a, st, samples, st, channels);
             uint64_t loud = 0;
-            for (uint32_t s = 0; s < nout * DM_AUDIO_SINK_CHANNELS; s++) {
+            for (uint32_t s = 0; s < (uint32_t)channels * nout; s++) {
                 int32_t v = st[s]; v = v > 32767 ? 32767 : v < -32768 ? -32768 : v;
                 dst[s] = (int16_t)v; loud |= (uint64_t)v;
             }
@@ -749,7 +766,7 @@ HLE_FORCE("_ZN2nn5audio30GetActiveAudioOutputDeviceNameEPNS0_15AudioDeviceNameE"
 // The SDK 12 names (Engage): the same service, the same answers
 HLE_FORCE("_ZN2nn5audio19ListAudioDeviceNameEPNS0_15AudioDeviceNameEi", "output device list (SDK 12 name): 1 built-in speaker", int, h_ad_List12, char *names, int n) { return h_ad_List(names, n); }
 HLE_FORCE("_ZN2nn5audio24GetActiveAudioDeviceNameEPNS0_15AudioDeviceNameE", "active output device (SDK 12 name): built-in speaker", void, h_ad_Active12, char *name) { out_devname(name); }
-HLE_FORCE("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", "output channel count: the route's (6 on a six-channel device, else 2)", int, h_ad_Channels, void) { return dm_audio_route(); }
+HLE_FORCE("_ZN2nn5audio41GetActiveAudioDeviceChannelCountForOutputEv", "output channel count: 2 normally, 6 only for experimental opt-in", int, h_ad_Channels, void) { return audren_output_channels(); }
 // Device volume: kept and read back (DRAGON QUEST VII Reimagined reads it at boot, main+0xee8edc), not applied: the host's output has the system's own volume
 static _Atomic float g_dev_vol = 1.0f;
 HLE_FORCE("_ZN2nn5audio26SetAudioDeviceOutputVolumeEPKNS0_15AudioDeviceNameEf", "device volume; kept for the getter, not applied by the host", void, h_ad_SetVol, const char *name, float v) { (void)name; atomic_store(&g_dev_vol, v); }
@@ -862,3 +879,6 @@ HLE_FORCE("_ZN2nn5audio36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEve
     atomic_store(&g_ad_switch_binding, hle_system_event_binding(ev));
 }
 HLE_FORCE("_ZN2nn5audio21GetActiveChannelCountEv", "output channel count (SDK 7 name): the route's", int, h_ad_Channels7, void) { return dm_audio_route(); }
+
+int dm_audio_route(void) { return audren_output_channels(); }
+int dm_audio_output_channels(void) { return audren_output_channels(); }

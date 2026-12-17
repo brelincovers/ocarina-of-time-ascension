@@ -2090,3 +2090,11 @@ PALMA_FAIL("_ZN2nn3hid37SetPalmaDataBaseIdentificationVersionERKNS0_21PalmaConne
 PALMA_FAIL("_ZN2nn3hid19SuspendPalmaFeatureERKNS0_21PalmaConnectionHandleERKNS_4util10BitFlagSetILi32ENS0_12PalmaFeatureEEE", "feature suspension", h_hid_PalmaSuspend, const void *h, const void *f)
 PALMA_FAIL("_ZN2nn3hid16ReadPalmaPlayLogERKNS0_21PalmaConnectionHandleERKt", "play log read", h_hid_PalmaLogRead, const void *h, const uint16_t *i)
 PALMA_FAIL("_ZN2nn3hid17ResetPalmaPlayLogERKNS0_21PalmaConnectionHandleERKt", "play log reset", h_hid_PalmaLogReset, const void *h, const uint16_t *i)
+
+static pthread_once_t g_script_only_once = PTHREAD_ONCE_INIT;
+static int g_script_only;
+static void script_only_init(void) {
+    const char *e = getenv("DM_INPUT_SCRIPT_ONLY"); g_script_only = e && !strcmp(e, "1");
+    if (g_script_only) LOG("DM_INPUT_SCRIPT_ONLY: guest receives scripted input only; physical DM_REC recording remains active; native app controls unchanged");
+}
+int dm_input_script_only(void) { pthread_once(&g_script_only_once, script_only_init); return g_script_only; }

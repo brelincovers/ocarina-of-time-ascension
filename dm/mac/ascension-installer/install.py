@@ -162,7 +162,7 @@ def check_tools(source, env):
 def install(candidate, destination, previous, version, revision, env, log):
     event("stage", name="Signing and checking the new app")
     info = plist(candidate)
-    if info.get("CFBundleIdentifier") != BUNDLE_ID or info.get("DMTitleID") != TITLE_ID or not info.get("DMChain"):
+    if info.get("CFBundleIdentifier") != BUNDLE_ID or info.get("DMTitleID") != TITLE_ID or info.get("DMChain") != "61b12039b76a":
         raise InstallError("The generated app has an unexpected profile or shader chain.")
     info.update(CFBundleName=APP_NAME, CFBundleDisplayName=APP_NAME, CFBundleShortVersionString=version["version"], CFBundleVersion=version["build"], DMCommit=revision)
     (candidate / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
@@ -229,6 +229,8 @@ def main(args):
     event("log", path=str(log))
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DM_", "DMSH_"))}
     env.update(TMPDIR=str(tmp), PYTHONDONTWRITEBYTECODE="1", PIP_NO_CACHE_DIR="1")
+    if previous:
+        env["ASCENSION_UPDATE_FROM"] = str(destination)
     with (workspace / ".lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -254,7 +256,7 @@ def main(args):
         candidate = workspace / destination.name
         run([
             python, source / "scripts/build_ipa_from_nsp.py", nup, "--platform", "mac-app",
-            "--title-id", TITLE_ID, "--package", f"v{PACKAGE_VERSION}", "--no-seen-shaders",
+            "--title-id", TITLE_ID, "--package", f"v{PACKAGE_VERSION}", "--no-seen-shaders", "--prebake",
             "--bundle-id", BUNDLE_ID, "--app-name", APP_NAME, "--progress", "json",
             "--work-dir", workspace / "game", "--out", candidate, *metal,
         ], env, log)
