@@ -18,7 +18,6 @@ import tarfile
 import tempfile
 
 TITLE_ID = "0400486024DEC000"
-PACKAGE_VERSION = 131072
 BUNDLE_ID = "org.nxnative.oot.ascension.framegen.latest20261115"
 APP_NAME = "Ocarina of Time"
 GIB = 1024 ** 3
@@ -115,11 +114,16 @@ def check_nup(nup, source):
             title, base, updates, _ = scan(container)
             if f"{title:016X}" != TITLE_ID:
                 raise InstallError("Select a Switch 2 Ocarina of Time NUP.")
-            update = updates.get(PACKAGE_VERSION)
-            if update is None:
-                raise InstallError(f"The NUP needs the complete v{PACKAGE_VERSION} update.")
-            registered = load(TITLE_ID).builds()[f"v{PACKAGE_VERSION}"]
-            exefs = update.exefs if update.exefs != NO_DIR else base.exefs if base else NO_DIR
+            # 1.1.3 ships as a complete base. The older NUP also contains
+            # a base (1.0.0), so require matching program IDs in both cases.
+            if updates and max(updates) != 131072:
+                raise InstallError("Unsupported update. Select the full 1.1.1 or 1.1.3 NUP.")
+            package = "v131072" if updates else "v0"
+            selected = updates[131072] if updates else base
+            if selected is None:
+                raise InstallError("No game program package found.")
+            registered = load(TITLE_ID).builds()[package]
+            exefs = selected.exefs if selected.exefs != NO_DIR else base.exefs if base else NO_DIR
             if exefs == NO_DIR:
                 raise InstallError("This NUP is missing its game program files.")
             for module, expected in registered.items():
@@ -133,7 +137,8 @@ def check_nup(nup, source):
             container.close()
     except (Error, OSError) as error:
         raise InstallError(str(error)) from error
-    event("say", msg=f"Verified title {TITLE_ID}, update v{PACKAGE_VERSION}, and registered module IDs.")
+    event("say", msg=f"Verified title {TITLE_ID}, game {registered['display']} ({package}), and registered module IDs.")
+    return package
 
 
 def check_tools(source, env):
@@ -237,7 +242,7 @@ def main(args):
         except BlockingIOError as error:
             raise InstallError("This NUP is already being built in that installation folder.") from error
         source = prepare_source(workspace, resources)
-        check_nup(nup, source)
+        package = check_nup(nup, source)
         event("stage", name="Checking Xcode and build tools")
         metal = check_tools(source, env)
         extracted = workspace / "game/extract"
@@ -256,7 +261,7 @@ def main(args):
         candidate = workspace / destination.name
         run([
             python, source / "scripts/build_ipa_from_nsp.py", nup, "--platform", "mac-app",
-            "--title-id", TITLE_ID, "--package", f"v{PACKAGE_VERSION}", "--no-seen-shaders", "--prebake",
+            "--title-id", TITLE_ID, "--package", package, "--no-seen-shaders", "--prebake",
             "--bundle-id", BUNDLE_ID, "--app-name", APP_NAME, "--progress", "json",
             "--work-dir", workspace / "game", "--out", candidate, *metal,
         ], env, log)

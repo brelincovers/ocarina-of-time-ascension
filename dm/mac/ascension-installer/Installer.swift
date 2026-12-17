@@ -197,7 +197,7 @@ struct AscensionInstaller: App {
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 15) {
-                    selection("Switch 2 NUP", value: installer.nup?.lastPathComponent, fallback: "Ocarina of Time · v131072",
+                    selection("Switch 2 NUP", value: installer.nup?.lastPathComponent, fallback: "Ocarina of Time · 1.1.1 or 1.1.3",
                               button: "Choose NUP…", action: installer.chooseNUP)
                     selection("Install folder", value: installer.folder?.path, fallback: "Choose where the Mac app will go",
                               button: "Choose Folder…", action: installer.chooseFolder)

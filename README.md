@@ -2,7 +2,12 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 1.6.1 · build 11
+## Ascension 1.7 · build 12
+
+Updated the Metal render-target clears, texture tracking, pass synchronization
+and OoT pipeline prewarm list from nxnative b8938182a. The installer detects
+1.1.1 or 1.1.3 by program module IDs. It builds the revision you supply.
+Changing Ascension versions alone does not update the game data.
 
 Performance → Automatic display profile selects 30 FPS on an external TV
 and 40 FPS on the built-in 120 Hz ProMotion panel at launch. A fixed
@@ -66,7 +71,7 @@ No gameplay performance figure is implied by the offline pipeline count.
 ## Install Ocarina of Time Ascension on a Mac
 
 1. [Download Ascension Installer](dm/mac/ascension-installer/Ascension-Installer.zip?raw=true), unzip it, and open **Ascension Installer.app**.
-2. Choose your own Switch 2 Ocarina of Time `.nup` containing update `v131072`, then choose an installation folder.
+2. Choose your own Switch 2 Ocarina of Time `.nup` for 1.1.1 (v131072) or 1.1.3 (complete base package), then choose an installation folder.
 3. Click **Build & Install**. The app builds locally and appears in the folder you chose. A compatible Ascension install in that folder keeps its saves and preferences.
 
 The installer includes the Ascension build source. Your NUP is the game input and stays on your Mac. An Apple silicon Mac with macOS 26.6 or later, full Xcode with the Metal Toolchain, and [Homebrew](https://brew.sh) tools are required. The first build can take several hours. [Installer setup and source](dm/mac/ascension-installer/README.md).
@@ -108,6 +113,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
 - [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
 - [Kunitsu-Gami: Path of the Goddess](dm/games/04000470212CE000/README.md)
+- [Lies of P: Complete Edition](dm/games/0400F0E024D46000/README.md)
 - [Mario Kart 8 Deluxe](dm/games/0400152000022000/README.md)
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
@@ -116,6 +122,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md)
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
+- [Overcooked! 2 – Nintendo Switch 2 Edition](dm/games/04006FD0080B2001/README.md)
 - [Persona 3 Reload](dm/games/040091C0232EE000/README.md)
 - [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md)
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0400F43008C44001/README.md)
