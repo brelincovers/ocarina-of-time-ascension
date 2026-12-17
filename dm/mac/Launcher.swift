@@ -19,6 +19,8 @@ private enum TVProfile {
     static let autoKey = "AscensionAutomaticDisplay161"
     static var automatic: Bool { UserDefaults.standard.object(forKey: autoKey) as? Bool ?? true }
     static var quality: String { UserDefaults.standard.string(forKey: "AscensionQuality20") ?? "balanced" }
+    static let fullScaleKey = "AscensionFullScaleOnMacBook"
+    static var fullScale: Bool { UserDefaults.standard.object(forKey: fullScaleKey) as? Bool ?? true }
     static func applyFilters() {
         guard info("DMAscensionProfile") == "ascension" else { return }
         let prefs = UserDefaults.standard
@@ -38,14 +40,15 @@ private enum TVProfile {
         }
         setenv("DM_ASC_HDR_ROLL", prefs.string(forKey: "AscensionHighlights20") ?? "natural", 0)
     }
-    static func settings(builtIn: Bool, hz: Int, preset: String = quality) -> [String:String] {
+    static func settings(builtIn: Bool, hz: Int, preset: String = quality, fullScaleOnMacBook: Bool = fullScale) -> [String:String] {
         let fast = builtIn && hz >= 119
+        let full = builtIn && fullScaleOnMacBook
         let scale: String
         switch preset {
         case "light": scale = fast ? "0.70" : "0.80"
-        case "quality": scale = fast ? "0.90" : "0.95"
+        case "quality": scale = full ? "1.00" : (fast ? "0.90" : "0.95")
         case "ultra": scale = "1.00"
-        default: scale = fast ? "0.80" : "0.90"
+        default: scale = full ? "1.00" : (fast ? "0.80" : "0.90")
         }
         return ["DM_FPS_TARGET":fast ? "40" : "30", "DM_FRAMEGEN":"0",
                 "DM_UPSCALER":"metalfx", "DM_PRESENT_UPSCALE":"off",
@@ -347,6 +350,7 @@ struct LauncherView: View {
     private var cloudEnabled: Bool { info("DMAscensionProfile") == "ascension" &&
         (Bundle.main.object(forInfoDictionaryKey: "DMSaveSyncChoice") as? Bool) == true }
 
+    @AppStorage(TVProfile.fullScaleKey) private var fullScaleOnMacBook = true
     @AppStorage("AscensionQuality20") private var sceneQuality = "balanced"
     @AppStorage("AscensionEdges20") private var edges = "temporal"
     @AppStorage("AscensionFoliage14") private var foliage = false
@@ -537,7 +541,13 @@ struct LauncherView: View {
                         }.onChange(of: sceneQuality) { _, _ in
                             TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main)
                         }
-                        Text("Balanced targets 30 FPS on TV and 40 FPS on ProMotion. Higher scales can reduce frame rate.").foregroundStyle(.secondary)
+                        if sceneQuality == "balanced" || sceneQuality == "quality" {
+                            Toggle("100% render scale on MacBook", isOn: $fullScaleOnMacBook)
+                                .onChange(of: fullScaleOnMacBook) { _, _ in
+                                    TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main)
+                                }
+                        }
+                        Text("Targets 30 FPS on TV and 40 FPS on 120 Hz ProMotion. Higher scales can reduce frame rate.").foregroundStyle(.secondary)
                     }
                     Toggle("Depth of field during gameplay", isOn: $fieldDof)
                     Toggle("Extend existing vegetation distances", isOn: $foliage)

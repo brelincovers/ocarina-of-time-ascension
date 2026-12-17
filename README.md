@@ -2,7 +2,7 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 2.0 · build 17
+## Ascension 2.0 · build 18
 
 Temporal AA defaults on for new profiles. With MetalFX Spatial, frame generation
 off and sharpness below 100%, it reprojects the previous resolved scene using
@@ -41,9 +41,12 @@ Performance → Automatic display profile selects 30 FPS on an external TV
 and 40 FPS on the built-in 120 Hz ProMotion panel at launch. A fixed
 60 Hz laptop mode falls back to 30. Disable automation for manual settings.
 Both profiles disable frame generation and apply edge smoothing before the HUD.
-Balanced uses 16× anisotropic filtering with 90% render scale on TV and 80%
-on ProMotion. Performance uses 8× at 80% and 70% respectively. Quality raises
-the scales to 95% and 90%. Ultra uses 100% on both. MetalFX sharpness at
+Balanced uses 16× anisotropic filtering and renders at 100% on the built-in
+display and 90% on TV. Quality also uses 100% on the laptop and 95% on TV.
+Turn off **100% render scale on MacBook** under Scene detail to restore 80%
+for Balanced or 90% for Quality on 120 Hz ProMotion. The percentage applies
+to the game image before MetalFX. Performance keeps 8× filtering with 80%
+on TV and 70% on ProMotion. Ultra always uses 100% on both. MetalFX sharpness at
 maximum bypasses the mixed scene pass and edge smoothing.
 
 To exercise the scene filter under Metal validation, run
