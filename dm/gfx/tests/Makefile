@@ -1037,6 +1037,11 @@ check_t_mfx_evict: t_mfx_evict
 $(OBJ_DIR)/t/t_upscaler_mfx.m.o: t_mfx_passes.h
 t_upscaler_mfx: $(OBJ_DIR)/t/t_upscaler_mfx.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_ascension_stable
+check_ascension_stable: t_upscaler_mfx
+	DM_NVN_ENC_THREAD=0 DM_UPSCALER=metalfx DM_UPSCALER_SHARPNESS=0.5 DM_ASC_AA=stable DM_ASC_TEST_STABLE=1 MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
+	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_UPSCALER_SHARPNESS=0.5 DM_ASC_AA=stable DM_ASC_TEST_STABLE=1 MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
+
 .PHONY: check_t_upscaler_mfx
 # (MetalFX's Metal 4 scaler stops under Metal validation on a barrier-stage setting of its own that has no public API, "_outputTextureBarrierStages not set": its run is without it)
 check_t_upscaler_mfx: t_upscaler_mfx

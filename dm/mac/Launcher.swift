@@ -18,13 +18,27 @@ private enum TVProfile {
     }
     static let autoKey = "AscensionAutomaticDisplay161"
     static var automatic: Bool { UserDefaults.standard.object(forKey: autoKey) as? Bool ?? true }
-    static func settings(builtIn: Bool, hz: Int) -> [String:String] {
+    static var quality: String { UserDefaults.standard.string(forKey: "AscensionQuality20") ?? "balanced" }
+    static func applyFilters() {
+        guard info("DMAscensionProfile") == "ascension" else { return }
+        let prefs = UserDefaults.standard
+        setenv("DM_ASC_AA", prefs.string(forKey: "AscensionEdges20") ?? "stable", 0)
+        setenv("DM_ASC_HDR_ROLL", prefs.string(forKey: "AscensionHighlights20") ?? "natural", 0)
+    }
+    static func settings(builtIn: Bool, hz: Int, preset: String = quality) -> [String:String] {
         let fast = builtIn && hz >= 119
+        let scale: String
+        switch preset {
+        case "light": scale = fast ? "0.70" : "0.80"
+        case "quality": scale = fast ? "0.90" : "0.95"
+        case "ultra": scale = "1.00"
+        default: scale = fast ? "0.80" : "0.90"
+        }
         return ["DM_FPS_TARGET":fast ? "40" : "30", "DM_FRAMEGEN":"0",
                 "DM_UPSCALER":"metalfx", "DM_PRESENT_UPSCALE":"off",
                 "DM_SCREEN_ASPECT":builtIn ? "auto" : "0",
-                "DM_NVN_ANISO":"8", "DM_RENDER_SCALE":fast ? "0.80" : "0.90",
-                "DM_UPSCALER_SHARPNESS":"0.60", "DM_DYNAMIC_RESOLUTION":"0", "DM_FPS_HOLD":"on"]
+                "DM_NVN_ANISO":preset == "light" ? "8" : "16", "DM_RENDER_SCALE":scale,
+                "DM_UPSCALER_SHARPNESS":preset == "ultra" ? "0.60" : "0.50", "DM_DYNAMIC_RESOLUTION":"0", "DM_FPS_HOLD":"on"]
     }
     static func plan(_ screen: NSScreen?) -> [String:String] {
         let id = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 ?? CGMainDisplayID()
@@ -320,6 +334,9 @@ struct LauncherView: View {
     private var cloudEnabled: Bool { info("DMAscensionProfile") == "ascension" &&
         (Bundle.main.object(forInfoDictionaryKey: "DMSaveSyncChoice") as? Bool) == true }
 
+    @AppStorage("AscensionQuality20") private var sceneQuality = "balanced"
+    @AppStorage("AscensionEdges20") private var edges = "stable"
+    @AppStorage("AscensionHighlights20") private var highlights = "natural"
     @AppStorage("AscensionAutomaticDisplay161") private var automaticDisplay = true
 
     private func refreshCloud() {
@@ -463,6 +480,16 @@ struct LauncherView: View {
                     Text("Dark").tag("dark")
                 }.pickerStyle(.segmented)
             }
+            if info("DMAscensionProfile") == "ascension" {
+                Section("HDR highlights") {
+                    Picker("Highlight roll-off", selection: $highlights) {
+                        Text("Original").tag("off")
+                        Text("Natural").tag("natural")
+                        Text("Soft").tag("soft")
+                    }
+                    Text("Natural and Soft smooth the brightest tones using the active display’s HDR headroom. SDR is unchanged.").foregroundStyle(.secondary)
+                }
+            }
             Section("Display status") {
                 LabeledContent("Launcher display", value: screen?.localizedName ?? "Unavailable")
                 if let screen {
@@ -482,9 +509,30 @@ struct LauncherView: View {
                 Text("Docked mode uses the game’s HDR10 signal on an HDR display. The Mac adapts it to the active screen.").foregroundStyle(.secondary)
             }
         case .graphics:
-            Section("Availability") {
-                Text("MetalFX scene reconstruction and final display scaling are independent. Each runs only on compatible images. Temporal reconstruction and SMAA are unavailable.")
-                    .foregroundStyle(.secondary)
+            if info("DMAscensionProfile") == "ascension" {
+                Section("Scene detail") {
+                    if automaticDisplay {
+                        Picker("Rendering budget", selection: $sceneQuality) {
+                            Text("Performance").tag("light")
+                            Text("Balanced").tag("balanced")
+                            Text("Quality").tag("quality")
+                            Text("Ultra").tag("ultra")
+                        }.onChange(of: sceneQuality) { _, _ in
+                            TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main)
+                        }
+                        Text("Balanced targets 30 FPS on TV and 40 FPS on ProMotion. Higher scales can reduce frame rate.").foregroundStyle(.secondary)
+                    }
+                    Picker("Edge smoothing", selection: $edges) {
+                        Text("Off").tag("off")
+                        Text("Spatial").tag("spatial")
+                        Text("Stabilized").tag("stable")
+                    }
+                    if m.values["DM_UPSCALER"] != "metalfx" || m.values["DM_FRAMEGEN"] == "1" || Double(m.values["DM_UPSCALER_SHARPNESS"] ?? "1") == 1 {
+                        Text("Edge smoothing needs MetalFX Spatial, sharpness below 100% and frame generation off.").foregroundStyle(.secondary)
+                    } else {
+                        Text("Stabilized compares nearby detail with the previous frame before the HUD is drawn. Choose Spatial if moving edges leave trails.").foregroundStyle(.secondary)
+                    }
+                }
             }
         case .controls:
             EmptyView()
@@ -677,6 +725,7 @@ struct CloudSavesSection: View {
 private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let model: LauncherModel
     var window: NSWindow?
+    var playScreen: NSScreen?
     var play = false
 
     init(_ model: LauncherModel) { self.model = model }
@@ -721,6 +770,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func finish(_ play: Bool) {
         guard let w = window else { return }
+        playScreen = w.screen
         window = nil; self.play = play
         // The main thread blocks in launcher.c's waitpid once run() returns, so the window must leave the screen now: no fade-out (it runs on later run-loop passes),
         // and dmMacLauncher flushes the order-out (AppKit commits it at the end of a pass). Without both, the window stayed on screen, not responding, until the game ended
@@ -802,13 +852,15 @@ public func dmMacLauncher() -> Int32 {
     CATransaction.flush()   // finish's order-out
     app.setActivationPolicy(.prohibited)   // the host is the game's app from here on
     guard launcher.play else { fputs("launcher: quit without starting the game\n", stderr); return 0 }
-    TVProfile.configure(model, launcher.window?.screen ?? NSScreen.main)
+    TVProfile.configure(model, launcher.playScreen ?? NSScreen.main)
+    TVProfile.applyFilters()
     model.apply()
     return 1
 }
 
 @_cdecl("dm_ascension_display_defaults")
 public func dmAscensionDisplayDefaults() {
+    TVProfile.applyFilters()
     guard TVProfile.automatic else { return }
     var fixed = Set<String>()
     for key in ["DM_ENV_LAUNCH_KEYS", "DM_ENV_FILE_KEYS"] {

@@ -325,7 +325,21 @@ int main(int argc, char **argv) { @autoreleasepool {
         fill(written, MTLClearColorMake(0, 0, 0, 1)); S.tex[5][0] = 701; S.img[5][1] = 702; s_in = g_up_mfx_straight[0]; s_out = g_up_mfx_straight[1]; mtl_sub_begin();
         CHECK(up_mfx_encode(named), "MetalFX takes square-rooted RGBA16F input");
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the square-rooted RGBA16F submission completes");
-        CHECK(g_up_mfx_straight[0] == s_in && g_up_mfx_straight[1] == s_out + 1, "a square-rooted whole RGBA16F input still goes through the squaring copy; the output straight");
+        if (getenv("DM_ASC_TEST_STABLE")) {
+            CHECK(g_up_mfx_straight[1] == s_out, "stabilized mode resolves before the HUD");
+            // Two adjacent frames, a gap, then a fresh pair. A constant
+            // field must survive both history rotation and invalidation.
+            for (int f = 1; f <= 5; ++f) {
+                if (f == 3) continue;
+                mtl_set_frame(f);
+                mtl_sub_begin();
+                CHECK(up_mfx_encode(named), "scene submitted");
+                CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "history submission completes");
+                CHECK(matches(written, squared, MTLRegionMake2D(0, 0, 1920, 1080), black), "history preserves constant scene");
+            }
+        } else {
+            CHECK(g_up_mfx_straight[0] == s_in && g_up_mfx_straight[1] == s_out + 1, "a square-rooted whole RGBA16F input still goes through the squaring copy; the output straight");
+        }
         CHECK(matches(written, squared, MTLRegionMake2D(0, 0, 1920, 1080), black), "the square-rooted RGBA16F input comes out squared into linear colour");
         // Same display encoding in and out (UP_COLOR_SAME): Star Fox's RGBA16F → RGBA8_SRGB image (viewed as RGBA8Unorm by img_binding), Xenoblade DE's RGBA8Unorm → RGBA8Unorm,
         // a cropped subrectangle, and rejection of float → float and sRGB-sampled input

@@ -110,6 +110,16 @@ static float bt2446_a(float y_sdr, float4 u) {
 // primary can leave the gamut and is clipped at 0. The matrices assume BT.709 primaries, which the HDR layer (kCGColorSpaceExtendedLinearSRGB) shows as the SDR layer (kCGColorSpaceSRGB) shows its bytes. Alpha is 1:
 // the Switch's scan-out ignores the window's alpha. The numbers behind ITM_SMOOTH and the ranges: docs/reference/rendering.md, HDR output
 constant float ITM_SMOOTH = 0.12f;   // ln luminance: under the smallest gap of Method A over SDR at L_HDR 1000 for an 8-bit grey code (0.134 at code 1; wider above 1000)
+// EDR units. Preserve paper white and the RGB ratio above the knee.
+static inline float3 asc_shoulder(float3 rgb, float4 pq) {
+    float peak = pq.y;
+    if (peak <= 1.001f || pq.z <= 0.0f) return rgb;
+    float knee = 1.0f + (peak-1.0f)*pq.z;
+    float m = max(rgb.r,max(rgb.g,rgb.b));
+    if (m <= knee) return rgb;
+    float x = m-knee, span = peak-knee;
+    return rgb*((knee+x*span/(span+x))/m);
+}
 fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
     float3 lin = srgb_eotf(saturate(src_sample(in, t, s, c).rgb));
     float w = c.pq.x, y = max(dot(lin, float3(0.2126f, 0.7152f, 0.0722f)), 1e-20f), ys = y * w, ya = max(bt2446_a(y, c.itm), 1e-30f);
@@ -118,12 +128,12 @@ fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]],
     float h = k > 0.0f ? max(k - abs(a - b), 0.0f) / k : 0.0f, yo = exp(max(a, b) + k * h * h * 0.25f);
     float r = pq_oetf(float3(yo)).x / max(pq_oetf(float3(ys)).x, 1e-9f);
     float3 ictcp = M_LMS_PQ_TO_ICTCP * pq_oetf(M_BT709_TO_LMS * (lin * w));
-    return float4(max(M_LMS_TO_BT709 * pq_eotf(M_ICTCP_TO_LMS_PQ * (ictcp * r)), 0.0f) / w, 1);
+    return float4(asc_shoulder(max(M_LMS_TO_BT709 * pq_eotf(M_ICTCP_TO_LMS_PQ * (ictcp * r)), 0.0f) / w, c.pq), 1);
 }
 // The PQ window in linear BT.709 values, which the HDR layer (kCGColorSpaceExtendedLinearSRGB, as for fs_hdr_itm) shows as the SDR present shows its bytes. A colour
 // outside BT.709 keeps its negative values, which the extended colour space shows as the colour the game drew
 fragment float4 fs_pq_linear(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
-    return float4(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x), 1);
+    return float4(asc_shoulder(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x), c.pq), 1);
 }
 fragment float4 fs_pq_to_sdr(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
     return float4(srgb_oetf(saturate(M_BT2020_TO_BT709 * (pq_eotf(src_sample(in, t, s, c).rgb) / c.pq.x))), 1);

@@ -1,6 +1,6 @@
 # Ascension Installer
 
-The installer builds Ocarina of Time Ascension 1.7 for Apple silicon. It includes a snapshot of the matching nxnative build tools and the Ascension game profile. A complete Ocarina of Time Switch 2 NUP with title ID `0400486024DEC000` and version 1.1.1 or 1.1.3 supplies the game files.
+The installer builds Ocarina of Time Ascension 2.0 for Apple silicon. It includes a snapshot of the matching nxnative build tools and the Ascension game profile. A complete Ocarina of Time Switch 2 NUP with title ID `0400486024DEC000` and version 1.1.1 or 1.1.3 supplies the game files.
 
 ## First build
 

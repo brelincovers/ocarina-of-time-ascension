@@ -14,7 +14,7 @@ fragment float4 fsq(V in [[stage_in]], texture2d<float> t [[texture(0)]], sample
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; float4 c = t.sample(s, st / p[1].zw, level(0)); return float4(c.rgb * abs(c.rgb), c.a); }
 // The copies around MetalFX's spatial scaler (up_mfx_encode). p[2].x = blend with t1, a smooth picture of the same rectangle (0 = none); p[2].y = 1: the colour squared, sign kept
 // (square-root-encoded colour into linear); p[2].zw = t1's coordinate per source texel of the rectangle
-fragment float4 fsup(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
+fragment float4 fsup(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> t1 [[texture(1)]], texture2d<float> history [[texture(2)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; float4 c = t.sample(s, st / p[1].zw, level(0));
   if (p[2].x > 0) c = mix(c, t1.sample(s, (st - p[0].xy) * p[2].zw, level(0)), p[2].x);
   // Negative mode: reduce stair steps along the local edge tangent. Work
@@ -39,7 +39,27 @@ fragment float4 fsup(V in [[stage_in]], texture2d<float> t [[texture(0)]], textu
       float3 avg = (n+b+l+r)*0.25f;
       float detail = saturate(abs(center-dot(y,float4(0.25f))) / span);
       float3 filtered = mix(c.rgb,along,0.55f*saturate(len/span));
-      filtered = mix(filtered,avg,0.26f*detail*detail);
+      // Isolated highlights and near-Nyquist patterns need stronger
+      // suppression than coherent lines. Keep the operation in linear RGB.
+      float isolated = smoothstep(0.48f,0.95f,detail);
+      filtered = mix(filtered,avg,0.26f*detail*detail + 0.16f*isolated);
+      float2 sceneUV = (st - p[0].xy) * p[2].zw;
+      float3 raw = t1.sample(s,sceneUV,level(0)).rgb;
+      float3 low = min(min(n,b),min(l,r)), high = max(max(n,b),max(l,r));
+      filtered = mix(filtered,clamp(raw,min(low,c.rgb),max(high,c.rgb)),0.16f*isolated);
+      if (p[2].y < -1.5f) {
+        // Nonrecursive, same-position history. Bound by both the current
+        // neighborhood and a small local change limit. Reject moving edges,
+        // disocclusions and chroma changes even at equal luminance.
+        float3 old = history.sample(s,sceneUV,level(0)).rgb;
+        float3 delta = abs(sqrt(max(old,0.0f))-sqrt(max(raw,0.0f)));
+        float diff = max(delta.r,max(delta.g,delta.b)) / max(hi,0.1f);
+        float trust = 1.0f-smoothstep(0.04f,0.20f,diff);
+        float3 limit = max(abs(raw),float3(hi*hi*0.20f))*0.12f;
+        float3 stable = clamp(old,raw-limit,raw+limit);
+        filtered += (stable-raw)*(0.35f*trust);
+        filtered = clamp(filtered,min(low,c.rgb),max(high,c.rgb));
+      }
       c.rgb = mix(c.rgb,filtered,smoothstep(threshold,2.5f*threshold,span));
     }
   }

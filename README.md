@@ -2,9 +2,15 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 1.7 · build 12
+## Ascension 2.0 · build 13
 
-Updated the Metal render-target clears, texture tracking, pass synchronization
+Graphics → Stabilized uses a single previous linear input before HUD composition.
+It limits history to consecutive frames of matching size and rejects large color
+changes. This is a screen-space filter without motion vectors. Spatial disables
+history. Display → HDR highlights follows screen headroom. Automatic display
+profiles offer four rendering budgets. Balanced is the default.
+
+The 1.7 update improved Metal render-target clears, texture tracking, pass synchronization
 and OoT pipeline prewarm list from nxnative b8938182a. The installer detects
 1.1.1 or 1.1.3 by program module IDs. It builds the revision you supply.
 Changing Ascension versions alone does not update the game data.
@@ -12,10 +18,14 @@ Changing Ascension versions alone does not update the game data.
 Performance → Automatic display profile selects 30 FPS on an external TV
 and 40 FPS on the built-in 120 Hz ProMotion panel at launch. A fixed
 60 Hz laptop mode falls back to 30. Disable automation for manual settings.
-Both profiles disable interpolation, use 8× surface filtering and smooth
-high-contrast edges during MetalFX scene reconstruction before the HUD.
-This spatial filter uses no frame history. It cannot remove all temporal
-shimmer. Set MetalFX sharpness to maximum to bypass the mixed scene pass.
+Both profiles disable frame generation and apply edge smoothing before the HUD.
+Balanced uses 16× anisotropic filtering with 90% render scale on TV and 80%
+on ProMotion. Performance uses 8× at 80% and 70% respectively. Quality raises
+the scales to 95% and 90%. Ultra uses 100% on both. MetalFX sharpness at
+maximum bypasses the mixed scene pass and edge smoothing.
+
+To exercise the scene filter under Metal validation, run
+`make -C dm/gfx/tests GAME=0400486024DEC000 check_ascension_stable`.
 
 ### Ascension 1.6 · build 10
 
