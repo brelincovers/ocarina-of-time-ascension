@@ -19,8 +19,8 @@ app="$stage/$name"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources"
 
-version=1.5.1
-app_build=8
+version=1.5.2
+app_build=9
 printf '{"version":"%s","build":"%s","revision":"%s"}\n' "$version" "$app_build" "$revision" > "$resources/Release.json"
 /bin/cp "$here/install.py" "$resources/"
 

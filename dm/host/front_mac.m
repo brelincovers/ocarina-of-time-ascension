@@ -1978,7 +1978,7 @@ static NSString *dmAudioRequestedMode(dm_audio_snapshot s) {
 }
 
 static NSString *dmAudioFallbackLabel(dm_audio_snapshot s) {
-    if (s.preference == DM_AUDIO_MODE_HEAD_TRACKED && s.playing && !s.head_tracking_configured)
+    if ((s.preference == DM_AUDIO_MODE_HEAD_TRACKED || (s.preference == DM_AUDIO_MODE_AUTO && s.head_tracking_available)) && s.playing && !s.head_tracking_configured)
         return s.head_tracking_available ? @"Head tracking is inactive on the current route" :
             @"The selected output does not support verified head tracking";
     switch (s.fallback_reason) {
@@ -2010,6 +2010,7 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
     NSInteger selection = item.tag;
     if (selection == DM_SOUND_SPATIAL_OFF) {
         selection = [defaults integerForKey:kDmSpeakerPrefKey];
+        if (selection == DM_AUDIO_MODE_AUTO) selection = DM_AUDIO_MODE_STEREO;
         if (selection < DM_AUDIO_MODE_AUTO || selection > DM_AUDIO_MODE_SURROUND)
             selection = DM_AUDIO_MODE_AUTO;
     } else if (selection <= DM_AUDIO_MODE_SURROUND) {
@@ -2041,7 +2042,8 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
     [menu removeAllItems];
     dm_audio_snapshot s;
     dm_audio_get_snapshot(&s);
-    BOOL spatial = s.preference >= DM_AUDIO_MODE_BINAURAL;
+    BOOL automatic = s.preference == DM_AUDIO_MODE_AUTO;
+    BOOL spatial = s.preference >= DM_AUDIO_MODE_BINAURAL || (automatic && s.head_tracking_available);
     NSString *device = s.device_name[0] ? ([NSString stringWithUTF8String:s.device_name] ?: @"Unknown device") :
         @"System Default";
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Output"]];
@@ -2074,7 +2076,8 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
 
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Spatial Audio"]];
-    [self addChoice:@"Off" toMenu:menu mode:DM_SOUND_SPATIAL_OFF selected:!spatial];
+    [self addChoice:@"Automatic" toMenu:menu mode:DM_AUDIO_MODE_AUTO selected:automatic];
+    [self addChoice:@"Off" toMenu:menu mode:DM_SOUND_SPATIAL_OFF selected:!automatic && !spatial];
     NSMenuItem *fixed = [self addChoice:@"Fixed" toMenu:menu mode:DM_AUDIO_MODE_APPLE_SPATIAL
                               selected:s.preference == DM_AUDIO_MODE_APPLE_SPATIAL];
     fixed.enabled = !s.output_open || s.source_channels == 6;
@@ -2090,7 +2093,7 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
         [menu addItemWithTitle:fallback action:nil keyEquivalent:@""].enabled = NO;
 
     [menu addItem:NSMenuItem.separatorItem];
-    NSInteger speakerMode = spatial ? [NSUserDefaults.standardUserDefaults integerForKey:kDmSpeakerPrefKey] : s.preference;
+    NSInteger speakerMode = spatial && !automatic ? [NSUserDefaults.standardUserDefaults integerForKey:kDmSpeakerPrefKey] : s.preference;
     NSMenu *formatMenu = [[NSMenu alloc] initWithTitle:@"Speaker Output"];
     formatMenu.autoenablesItems = NO;
     [self addChoice:@"Automatic" toMenu:formatMenu mode:DM_AUDIO_MODE_AUTO selected:speakerMode == DM_AUDIO_MODE_AUTO];
@@ -2098,7 +2101,7 @@ static NSString *dmAudioOutputLabel(dm_audio_snapshot s) {
     [self addChoice:@"5.1 Surround" toMenu:formatMenu mode:DM_AUDIO_MODE_SURROUND
            selected:speakerMode == DM_AUDIO_MODE_SURROUND].enabled = s.surround_layout_valid;
     if (spatial)
-        [formatMenu addItemWithTitle:@"Selecting an output turns Spatial Audio off" action:nil keyEquivalent:@""].enabled = NO;
+        [formatMenu addItemWithTitle:@"Automatic follows the connected output" action:nil keyEquivalent:@""].enabled = NO;
     [menu addItemWithTitle:@"Speaker Output" action:nil keyEquivalent:@""].submenu = formatMenu;
     NSMenuItem *settings = [menu addItemWithTitle:@"Sound Settings…" action:@selector(openSoundSettings:) keyEquivalent:@""];
     settings.target = self;

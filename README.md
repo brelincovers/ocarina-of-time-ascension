@@ -2,7 +2,14 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 1.5.1 · build 8
+## Ascension 1.5.2 · build 9
+
+Automatic routes the six-channel game mix through Apple SpatialMixer on
+AirPods Pro 3 and AirPods 4 and requests head tracking. Switching outputs
+rechecks the route. The Sound menu shows the rendering mode. Headphones
+receive two spatially rendered channels. Fixed and Stereo remain available.
+
+### Ascension 1.5.1 save sync
 
 The Mac launcher shows iCloud Drive status above the settings. Click the
 status to check again. The game keeps a local save and syncs committed

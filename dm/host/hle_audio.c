@@ -325,7 +325,7 @@ static int au_verified_head_tracking_device(AudioDeviceID device) {
     unsigned product = 0, vendor = 0;
     int matched = CFStringGetCString(model, uid, sizeof uid, kCFStringEncodingUTF8) &&
         sscanf(uid, "%x %x %c", &product, &vendor, &trailing) == 2 &&
-        vendor == 0x004c && product == 0x2019;   // AirPods 4 verified with live pose and mixer output
+        vendor == 0x004c && (product == 0x2019 || product == 0x2027); // AirPods 4 and AirPods Pro 3
     CFRelease(model);
     return matched;
 }
@@ -434,7 +434,7 @@ void dm_audio_get_snapshot(dm_audio_snapshot *out) {
         }
         if (!a->au) out->fallback_reason = DM_AUDIO_FALLBACK_OUTPUT_UNAVAILABLE;
         else if (a->ch == 6 && (out->preference == DM_AUDIO_MODE_APPLE_SPATIAL ||
-                 (out->preference == DM_AUDIO_MODE_HEAD_TRACKED && out->head_tracking_available)) &&
+                 ((out->preference == DM_AUDIO_MODE_HEAD_TRACKED || out->preference == DM_AUDIO_MODE_AUTO) && out->head_tracking_available)) &&
                  (!out->apple_spatial_configured || atomic_load(&a->apple_render_failed)))
             out->fallback_reason = DM_AUDIO_FALLBACK_APPLE_MIXER_UNAVAILABLE;
         else if (a->ch != 6 || out->binaural_active || out->apple_spatial_active)
@@ -454,6 +454,15 @@ void dm_audio_get_snapshot(dm_audio_snapshot *out) {
         out->fallback_reason = DM_AUDIO_FALLBACK_WAITING;
     }
     pthread_mutex_unlock(&g_aos_lock);
+}
+// Resolve on the control thread for both initial setup and device changes.
+// Preserve the user's Auto preference when leaving the headphone route.
+static dm_audio_mode au_route_mode(AudioUnit au, int channels) {
+    dm_audio_mode requested = dm_audio_mode_get();
+    if (requested == DM_AUDIO_MODE_AUTO && channels == 6 &&
+        au_verified_head_tracking_device(au_current_device(au)))
+        return DM_AUDIO_MODE_HEAD_TRACKED;
+    return requested;
 }
 static unsigned au_route_channels(const aout *a, AudioUnit au, dm_audio_mode desired, int *binaural) {
     *binaural = 0;
@@ -539,7 +548,7 @@ static OSStatus au_create_once(aout *a, int force_stereo) {
     unsigned ch = force_stereo && a->ch == 6 ? 2 : (unsigned)device_channels(a);
     int binaural = 0;
 #if !TARGET_OS_IPHONE
-    dm_audio_mode desired = dm_audio_mode_get();
+    dm_audio_mode desired = au_route_mode(a->au, a->ch);
     uint64_t generation = atomic_load_explicit(&g_route_generation, memory_order_acquire);
     ch = force_stereo && a->ch == 6 ? 2 : au_route_channels(a, a->au, desired, &binaural);
 #endif
@@ -735,7 +744,7 @@ static void au_route_refresh(aout *a, uint64_t now) {
     if (a->start_phase == AU_STARTING || a->start_phase == AU_CANCELED) return;
     AudioDeviceID dev = au_current_device(a->au);
     int target_binaural = 0;
-    dm_audio_mode desired = dm_audio_mode_get();
+    dm_audio_mode desired = au_route_mode(a->au, a->ch);
     unsigned target = a->ch == 6 ? au_route_channels(a, a->au, desired, &target_binaural) : (unsigned)a->ch;
     int active_binaural = atomic_load_explicit(&a->binaural_active, memory_order_acquire);
     int apple_failed = atomic_load_explicit(&a->apple_render_failed, memory_order_acquire);

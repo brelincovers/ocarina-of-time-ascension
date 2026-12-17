@@ -437,7 +437,7 @@ struct LauncherView: View {
                 }
                 Text("Change routing in the in-game Sound menu. Effective output, personalization and head tracking are reported there after playback starts.")
                     .foregroundStyle(.secondary)
-                Text("Discrete 5.1 requires a verified output layout. AirPods head tracking requires a supported active route.")
+                Text("Automatic uses head tracking on supported AirPods and discrete 5.1 on compatible speakers.")
                     .foregroundStyle(.secondary)
             }
         case .diagnostics:
