@@ -17,6 +17,32 @@ fragment float4 fsq(V in [[stage_in]], texture2d<float> t [[texture(0)]], sample
 fragment float4 fsup(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> t1 [[texture(1)]], sampler s [[sampler(0)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; float4 c = t.sample(s, st / p[1].zw, level(0));
   if (p[2].x > 0) c = mix(c, t1.sample(s, (st - p[0].xy) * p[2].zw, level(0)), p[2].x);
+  // Negative mode: reduce stair steps along the local edge tangent. Work
+  // in linear RGB but estimate contrast in a perceptual space for HDR.
+  if (p[2].y < 0) {
+    float2 px = 1.0f / p[1].zw, uv = st * px;
+    float3 w = float3(0.2126f, 0.7152f, 0.0722f);
+    float3 n = t.sample(s,uv-float2(0,px.y),level(0)).rgb;
+    float3 b = t.sample(s,uv+float2(0,px.y),level(0)).rgb;
+    float3 l = t.sample(s,uv-float2(px.x,0),level(0)).rgb;
+    float3 r = t.sample(s,uv+float2(px.x,0),level(0)).rgb;
+    float4 y = sqrt(max(float4(dot(n,w),dot(b,w),dot(l,w),dot(r,w)),0.0f));
+    float center = sqrt(max(dot(c.rgb,w),0.0f));
+    float hi = max(center,max(max(y.x,y.y),max(y.z,y.w)));
+    float lo = min(center,min(min(y.x,y.y),min(y.z,y.w)));
+    float span = hi-lo, threshold = max(0.025f,hi*0.085f);
+    if (span > threshold) {
+      float2 tangent = float2(y.y-y.x,y.z-y.w);
+      float len = max(abs(tangent.x),abs(tangent.y));
+      float2 d = px*tangent/max(len,0.0001f);
+      float3 along = 0.5f*(t.sample(s,uv+0.85f*d,level(0)).rgb+t.sample(s,uv-0.85f*d,level(0)).rgb);
+      float3 avg = (n+b+l+r)*0.25f;
+      float detail = saturate(abs(center-dot(y,float4(0.25f))) / span);
+      float3 filtered = mix(c.rgb,along,0.55f*saturate(len/span));
+      filtered = mix(filtered,avg,0.26f*detail*detail);
+      c.rgb = mix(c.rgb,filtered,smoothstep(threshold,2.5f*threshold,span));
+    }
+  }
   if (p[2].y > 0) c.rgb = c.rgb * abs(c.rgb);
   return c; }
 struct D { float d [[depth(any)]]; };

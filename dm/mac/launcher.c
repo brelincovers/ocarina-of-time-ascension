@@ -244,7 +244,11 @@ int main(int argc, char **argv) {
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
     int shown = window ? dm_mac_launcher() : 2;
     if (!shown) return 0;   // Quit: no game
-    if (shown == 2) saved_choices();
+    if (shown == 2) {
+        saved_choices();
+        extern void dm_ascension_display_defaults(void);
+        if (ascension_latest_20261115) dm_ascension_display_defaults();
+    }
     if (isolated) {
         setenv("DM_FPS_TARGET", "30", 0);
         setenv("DM_OPMODE", "1", 0);

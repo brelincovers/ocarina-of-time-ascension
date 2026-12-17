@@ -2,7 +2,17 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
-## Ascension 1.6 · build 10
+## Ascension 1.6.1 · build 11
+
+Performance → Automatic display profile selects 30 FPS on an external TV
+and 40 FPS on the built-in 120 Hz ProMotion panel at launch. A fixed
+60 Hz laptop mode falls back to 30. Disable automation for manual settings.
+Both profiles disable interpolation, use 8× surface filtering and smooth
+high-contrast edges during MetalFX scene reconstruction before the HUD.
+This spatial filter uses no frame history. It cannot remove all temporal
+shimmer. Set MetalFX sharpness to maximum to bypass the mixed scene pass.
+
+### Ascension 1.6 · build 10
 
 Choose Performance → Smooth 60 for a 16:9 TV. This targets 30 rendered
 frames plus up to 30 MetalFX intermediate frames. The scene uses 80%

@@ -31390,7 +31390,9 @@ static int copy_t2t_mix(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigne
         if (flags & NVN_COPY_FLAGS_MIRROR_X_BIT) { p[0] += sr->width; p[2] = -p[2]; }   // mirrored: walk the source region from its far edge
         if (flags & NVN_COPY_FLAGS_MIRROR_Y_BIT) { p[1] += sr->height; p[3] = -p[3]; }
         p[4] = dr->xoffset; p[5] = dr->yoffset; p[6] = sw; p[7] = sh;
-        if (mix) { p[8] = blend; p[9] = 0; p[10] = 1.f / sr->width; p[11] = 1.f / sr->height; }
+        if (mix) { p[8] = blend;
+            // Only Ascension's linear scene resolve, before HUD composition.
+            p[9] = !strcmp(DM_GAME_ID, "0400486024DEC000") && !asc_fg_on() ? -1.f : 0.f; p[10] = 1.f / sr->width; p[11] = 1.f / sr->height; }
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
         int whole = !dr->xoffset && !dr->yoffset && (unsigned)dr->width == dw && (unsigned)dr->height == dh;   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)

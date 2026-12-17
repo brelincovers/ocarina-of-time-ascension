@@ -16,11 +16,28 @@ private enum TVProfile {
         guard let gpu = MTLCreateSystemDefaultDevice() else { return false }
         return gpu.supportsFamily(.metal4) && MTLFXFrameInterpolatorDescriptor.supportsMetal4FX(gpu)
     }
-    static func settings(generated: Bool) -> [String:String] {
-        ["DM_FPS_TARGET": generated ? "30" : "60", "DM_FRAMEGEN": generated ? "1" : "0",
-         "DM_UPSCALER":"metalfx", "DM_PRESENT_UPSCALE":"off", "DM_SCREEN_ASPECT":"0",
-         "DM_NVN_ANISO":"8", "DM_RENDER_SCALE": generated ? "0.80" : "0.70",
-         "DM_UPSCALER_SHARPNESS":"0.7", "DM_DYNAMIC_RESOLUTION":"0", "DM_FPS_HOLD":"on"]
+    static let autoKey = "AscensionAutomaticDisplay161"
+    static var automatic: Bool { UserDefaults.standard.object(forKey: autoKey) as? Bool ?? true }
+    static func settings(builtIn: Bool, hz: Int) -> [String:String] {
+        let fast = builtIn && hz >= 119
+        return ["DM_FPS_TARGET":fast ? "40" : "30", "DM_FRAMEGEN":"0",
+                "DM_UPSCALER":"metalfx", "DM_PRESENT_UPSCALE":"off",
+                "DM_SCREEN_ASPECT":builtIn ? "auto" : "0",
+                "DM_NVN_ANISO":"8", "DM_RENDER_SCALE":fast ? "0.80" : "0.90",
+                "DM_UPSCALER_SHARPNESS":"0.60", "DM_DYNAMIC_RESOLUTION":"0", "DM_FPS_HOLD":"on"]
+    }
+    static func plan(_ screen: NSScreen?) -> [String:String] {
+        let id = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 ?? CGMainDisplayID()
+        let fixed = CGDisplayCopyDisplayMode(id)?.refreshRate ?? 0
+        let hz = fixed > 0 ? Int(fixed.rounded()) : screen?.maximumFramesPerSecond ?? 60
+        return settings(builtIn: CGDisplayIsBuiltin(id) != 0, hz: hz)
+    }
+    static func configure(_ model: LauncherModel, _ screen: NSScreen?) {
+        guard automatic, info("DMAscensionProfile") == "ascension" else { return }
+        let values = plan(screen)
+        for s in model.settings where !model.fixed.contains(s.env) {
+            if let value = values[s.env], s.accepts(value) { model.values[s.env] = value }
+        }
     }
     static func outputName() -> String {
         var d = AudioDeviceID(0), n = UInt32(MemoryLayout<AudioDeviceID>.size)
@@ -303,12 +320,7 @@ struct LauncherView: View {
     private var cloudEnabled: Bool { info("DMAscensionProfile") == "ascension" &&
         (Bundle.main.object(forInfoDictionaryKey: "DMSaveSyncChoice") as? Bool) == true }
 
-    private func applyTV(_ generated: Bool) {
-        let plan = TVProfile.settings(generated: generated)
-        for setting in m.settings {
-            if let value = plan[setting.env] { m.edit(setting, value) }
-        }
-    }
+    @AppStorage("AscensionAutomaticDisplay161") private var automaticDisplay = true
 
     private func refreshCloud() {
         guard cloudEnabled, !refreshing, !checking else { return }
@@ -357,6 +369,14 @@ struct LauncherView: View {
                             .help("Check iCloud Drive again. Changes are compared before play.")
                             .accessibilityLabel("iCloud Saves, " + cloudStatus.rawValue)
                             .onAppear { refreshCloud() }
+                            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { note in
+                                if let window = note.object as? NSWindow, window.isKeyWindow {
+                                    TVProfile.configure(m, window.screen)
+                                }
+                            }
+                            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+                                TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main)
+                            }
                             .onReceive(Timer.publish(every: 20, on: .main, in: .common).autoconnect()) { _ in
                                 if cloudStatus == .pending || cloudStatus == .unavailable { refreshCloud() }
                             }
@@ -371,6 +391,7 @@ struct LauncherView: View {
                             }
                             ForEach(m.settings.filter { AscensionPage.page(for: $0) == page && m.visible($0) && $0.env != "DM_GFX_SCALE" }) {
                                 SettingRow(s: $0, m: m)
+                                    .disabled(cloudEnabled && automaticDisplay && TVProfile.settings(builtIn: false, hz: 60)[$0.env] != nil)
                             }
                         } header: { Text(page.rawValue).accessibilityAddTraits(.isHeader) }
                         availability
@@ -509,12 +530,15 @@ struct LauncherView: View {
                 Button("Reset to tested defaults") { m.reset() }.disabled(!m.changed)
             }
         case .performance:
-            Section("TV • 16:9") {
-                HStack {
-                    Button("Smooth 60") { applyTV(true) }.disabled(!TVProfile.interpolation)
-                    Button("Direct 60") { applyTV(false) }
+            Section("Display profile") {
+                Toggle("Automatic display profile", isOn: $automaticDisplay)
+                    .onChange(of: automaticDisplay) { _, enabled in
+                        if enabled { TVProfile.configure(m, NSApp.keyWindow?.screen ?? NSScreen.main) }
+                    }
+                if automaticDisplay {
+                    LabeledContent("Target", value: (m.values["DM_FPS_TARGET"] ?? "30") + " FPS")
+                    Text("TV 30 FPS • Built-in ProMotion 40 FPS. Edge smoothing runs before the interface. Turn off Automatic to customize.").foregroundStyle(.secondary)
                 }
-                Text("Smooth targets 30 rendered frames plus 30 interpolated frames. Direct targets 60 rendered frames at lower scene resolution. Both retain full-size menus and 8× filtering.").foregroundStyle(.secondary)
             }
             Section("Frame pacing") {
                 Text("The frame-rate target is a request. Enable the Performance HUD in Diagnostics to check actual pacing.").foregroundStyle(.secondary)
@@ -769,6 +793,7 @@ public func dmMacLauncher() -> Int32 {
         return SaveCheck.withoutWindow() ? 2 : 0
     }
     let model = LauncherModel(file.settings)
+    TVProfile.configure(model, NSScreen.main)
     let app = NSApplication.shared, launcher = Launcher(model)
     app.setActivationPolicy(.regular)
     app.delegate = launcher
@@ -777,6 +802,21 @@ public func dmMacLauncher() -> Int32 {
     CATransaction.flush()   // finish's order-out
     app.setActivationPolicy(.prohibited)   // the host is the game's app from here on
     guard launcher.play else { fputs("launcher: quit without starting the game\n", stderr); return 0 }
+    TVProfile.configure(model, launcher.window?.screen ?? NSScreen.main)
     model.apply()
     return 1
+}
+
+@_cdecl("dm_ascension_display_defaults")
+public func dmAscensionDisplayDefaults() {
+    guard TVProfile.automatic else { return }
+    var fixed = Set<String>()
+    for key in ["DM_ENV_LAUNCH_KEYS", "DM_ENV_FILE_KEYS"] {
+        if let raw = getenv(key) {
+            for name in String(cString: raw).split(separator: " ") { fixed.insert(String(name)) }
+        }
+    }
+    for (key, value) in TVProfile.plan(NSScreen.main) where !fixed.contains(key) {
+        setenv(key, value, 1)
+    }
 }
