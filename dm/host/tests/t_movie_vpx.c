@@ -37,6 +37,7 @@ static uint64_t test_now = 1000000000ull;
 uint64_t now_ns(void) { return test_now; }
 __thread _Atomic int dm_host_work;   // hle_thread.c
 void dm_host_lock(pthread_mutex_t *m) { pthread_mutex_lock(m); }
+void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) { (void)fn; (void)arg; (void)prio; (void)stack_size; return NULL; }
 void mavc_drop(mavc *a) { (void)a; }   // hle_movie_avc.c: no H.264 here
 static void playing(void) {
     static mdec_t video = { .type = MD_TYPE_VP9, .nout = MD_NOUT_VIDEO, .started = 1 }, audio = { .type = MD_TYPE_VORBIS, .nout = MD_NOUT, .started = 1 }, other = { .type = MD_TYPE_VP9, .nout = MD_NOUT_VIDEO, .started = 1 };
@@ -60,8 +61,75 @@ static void playing(void) {
     for (int k = 0; k < MD_RATE_AFTER; k++) { assert(!dm_movie_hz()); HAND(video, vs, 3, 0); }   // times that give no rate: nn::movie's pictures count as 30 after MD_RATE_AFTER
     assert(dm_movie_hz() == 30);
     dm_movie_stopped(&video);
+    // Starvation-driven cap lift (issue #4073): under a lower target (30 / 40 fps), a 50+ fps video lifts the cap only once frame-cap-starved
+    // 1. Time-paced 60 fps video at 30 fps (2 pictures per present, like Mario Kart World's 640x360 race screen): never lifts, even across hitches, loops or slow frames
+    uint64_t pres = 1;
+    dm_movie_present(pres, 30);
+    for (int f = 0; f < 30; f++) {
+        test_now += f == 10 ? 150000000 : f >= 20 ? 50000000 : 33333333;   // normal 30 fps, one 150 ms hitch, then slow 20 fps frames
+        dm_movie_present(++pres, 30);
+        int64_t base = (int64_t)((f % 15) * 2) * 16667;   // loops every 30 pictures
+        HAND(other, os, 1, base);
+        HAND(other, os, 1, base + 16667);
+        assert(dm_movie_hz() == 0);
+    }
+    dm_movie_stopped(&other);
+    // 2. Time-paced 60 fps video on its own 60 Hz thread while the game presents at 30 fps: never lifts
+    for (int k = 0; k < 20; k++) {
+        test_now += 16666667;
+        if (k % 2 == 0) dm_movie_present(++pres, 30);
+        HAND(other, os, 1, (int64_t)k * 16667);
+        assert(dm_movie_hz() == 0);
+    }
+    dm_movie_stopped(&other);
+    // 3. Slow CPU decoder (25 ms decode per picture, no queued output left) at 30 fps: decoder is the bottleneck, not the frame cap
+    atomic_store(&other.dec_last, 25000000);
+    for (int k = 0; k < 20; k++) {
+        test_now += 33333333; dm_movie_present(++pres, 30);
+        HAND(other, os, 1, (int64_t)k * 16667);
+        assert(dm_movie_hz() == 0);
+    }
+    atomic_store(&other.dec_last, 0);
+    dm_movie_stopped(&other);
+    // 4. Paused presentation (presents not advancing): never lifts
+    for (int k = 0; k < 20; k++) {
+        test_now += 33333333;
+        HAND(other, os, 1, (int64_t)k * 16667);
+        assert(dm_movie_hz() == 0);
+    }
+    dm_movie_stopped(&other);
+    // 5. Frame-limited 1-picture-per-frame 60 fps movie at 30 fps (after a 4-picture pre-fill burst): stays 0 during pre-fill, then lifts to 60 and holds 60 once presents rise
+    atomic_store(&other.dec_last, 2000000);   // 2 ms decode: decoder is ahead
+    for (int k = 0; k < 4; k++) { test_now += 1000000; HAND(other, os, 1, (int64_t)k * 16667); assert(dm_movie_hz() == 0); }   // pre-fill burst
+    for (int k = 4; k < 4 + MD_RATE_PICS; k++) {
+        test_now += 33333333; dm_movie_present(++pres, 30);
+        HAND(other, os, 1, (int64_t)k * 16667);
+    }
+    assert(dm_movie_hz() == 60);
+    for (int k = 0; k < 12; k++) {   // once lifted, stays 60 while presenting at 60 fps until stopped
+        test_now += 16666667; dm_movie_present(++pres, 30);
+        HAND(other, os, 1, (int64_t)(4 + MD_RATE_PICS + k) * 16667);
+        assert(dm_movie_hz() == 60);
+    }
+    dm_movie_stopped(&other); assert(dm_movie_hz() == 0);
+    // 6. Frame-limited 1-picture-per-frame 60 fps movie at 40 fps: 0.67× speed lifts to 60
+    for (int k = 0; k < MD_RATE_PICS; k++) {
+        test_now += 25000000; dm_movie_present(++pres, 40);
+        HAND(other, os, 1, (int64_t)k * 16667);
+    }
+    assert(dm_movie_hz() == 60);
+    dm_movie_stopped(&other);
+    // 7. Lowering a higher cap stays immediate: 30 fps movie at 60 fps target, 60 fps movie at 120 fps target
+    dm_movie_present(++pres, 60);
+    HAND(video, vs, 3, 0); test_now += 33000000; HAND(video, vs, 3, 33333); assert(dm_movie_hz() == 30);
+    dm_movie_stopped(&video);
+    dm_movie_present(++pres, 120);
+    HAND(other, os, 1, 0); test_now += 16666667; HAND(other, os, 1, 16667); assert(dm_movie_hz() == 60);
+    dm_movie_stopped(&other);
+    atomic_store(&other.dec_last, 0);
+    dm_movie_present(0, 0);
 #undef HAND
-    puts("movie signal: the rate of the video pictures handed out in the last half second, the fastest decoder's; audio outputs do not count; a stop ends it");
+    puts("movie signal: the rate of the video pictures handed out in the last half second, the fastest decoder's; audio outputs do not count; a lower cap lifts only when starved; a stop ends it");
 }
 // A Flush (a seek, or a movie that loops) must not end the movie's Vorbis sound. A synthetic one-channel stream (both block sizes 64, all-zero residue; no game data), made as the demuxer hands it over:
 // the identification and setup headers, then raw audio packets. Before the fix, stb_vorbis_flush_pushdata left the decoder searching for an Ogg page and it gave no sample again
@@ -110,6 +178,78 @@ static void vorbis_flush(void) {
     assert(vorbis_samples(&d, audio, 8) == before);
     puts("Vorbis movie sound: the samples come again after a Flush");
 }
+
+// Generate AAC with the system encoder, then seek back to the first packet.
+// A flushed decoder must produce the same samples as a freshly opened decoder,
+// not overlap them with the tail of the old playback position. No game media.
+typedef struct { int16_t samples[48000 * 6]; unsigned pos, ch; } aac_input;
+static OSStatus aac_pcm(AudioConverterRef c, UInt32 *n, AudioBufferList *b, AudioStreamPacketDescription **pd, void *u) {
+    (void)c; (void)pd; aac_input *s = u;
+    if (*n > 48000 - s->pos) *n = 48000 - s->pos;
+    b->mNumberBuffers = 1;
+    b->mBuffers[0] = (AudioBuffer){s->ch, *n * s->ch * 2, s->samples + s->pos * s->ch};
+    s->pos += *n; return 0;
+}
+static void aac_output_capacity(void) {
+    static uint8_t halley[] = "text\0Movie/NX\0N6Halley13NXMoviePlayerE";
+    static uint8_t other[] = "text\0Movie/NX\0OtherMoviePlayer";
+    module_t main = {.base = other, .size = sizeof other, .ro_off = 5, .data_off = sizeof other};
+    mdec_t d = {.type = MD_TYPE_AAC, .mode = MD_MODE_CPU, .ch = 2};
+    void *self[2] = {NULL, &d};
+    int size, mode;
+    d.aac_sdk_capacity = md_has_halley_nx_movie_player(&main);
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 4096 && mode == MD_MODE_CPU);
+    main = (module_t){.base = halley, .size = sizeof halley, .ro_off = 5, .data_off = sizeof halley - 1};
+    assert(!md_has_halley_nx_movie_player(&main));  // the player name must be complete and in read-only data
+    main.data_off = sizeof halley;
+    d.aac_sdk_capacity = md_has_halley_nx_movie_player(&main);
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 8192 && mode == MD_MODE_CPU);
+    uint8_t sbr = 5 << 3;
+    d.aac_sdk_capacity = 0;
+    d.vhdr[0] = &sbr; d.vhdr_n[0] = 1;
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 8192 && mode == MD_MODE_CPU);
+}
+
+static void aac_flush(unsigned ch) {
+    aac_input *input = calloc(1, sizeof *input); assert(input); input->ch = ch;
+    for (unsigned i = 0; i < 48000 * ch; i++) input->samples[i] = (int16_t)((i * 37u % 24000) - 12000);
+    AudioStreamBasicDescription pcm = {.mSampleRate = 48000, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+        .mBytesPerPacket = 2 * ch, .mFramesPerPacket = 1, .mBytesPerFrame = 2 * ch, .mChannelsPerFrame = ch, .mBitsPerChannel = 16};
+    AudioStreamBasicDescription compressed = {.mSampleRate = 48000, .mFormatID = kAudioFormatMPEG4AAC,
+        .mFramesPerPacket = 1024, .mChannelsPerFrame = ch};
+    AudioConverterRef encoder = NULL; assert(!AudioConverterNew(&pcm, &compressed, &encoder));
+    uint8_t packets[12][8192]; unsigned lengths[12];
+    for (int i = 0; i < 12; i++) {
+        UInt32 n = 1; AudioStreamPacketDescription desc;
+        AudioBufferList b = {1, {{ch, sizeof packets[i], packets[i]}}};
+        assert(!AudioConverterFillComplexBuffer(encoder, aac_pcm, input, &n, &b, &desc));
+        assert(n == 1 && b.mBuffers[0].mDataByteSize > 0);
+        lengths[i] = b.mBuffers[0].mDataByteSize;
+    }
+    AudioConverterDispose(encoder); free(input);
+    mdec_t d = {.type = MD_TYPE_AAC, .nout = MD_NOUT_AAC, .started = 1, .ch = (int)ch, .rate = 48000};
+    pthread_mutex_init(&d.dmu, NULL); pthread_mutex_init(&d.mu, NULL);
+    uint8_t first[16384]; size_t first_n = 0;
+    for (int i = 0; i < 12; i++) {
+        assert(md_aac(&d, packets[i], (int)lengths[i], 0));
+        assert(d.out[0].bytes == 1024 * ch * 2);
+        if (!i) { first_n = d.out[0].bytes; assert(first_n <= sizeof first); memcpy(first, d.out[0].frm, first_n); }
+    }
+    // Negative control: replaying packet zero without resetting retains the
+    // previous position's overlap. This is the behavior before the repair.
+    assert(md_aac(&d, packets[0], (int)lengths[0], 0));
+    assert(d.out[0].bytes == first_n && memcmp(first, d.out[0].frm, first_n));
+    void *self[2] = {NULL, &d};
+    for (int repeat = 0; repeat < 3; repeat++) {
+        assert(!h_movie_Flush(self));
+        assert(md_aac(&d, packets[0], (int)lengths[0], 0));
+        assert(d.out[0].bytes == first_n && !memcmp(first, d.out[0].frm, first_n));
+    }
+    AudioConverterDispose(d.aac); free(d.out[0].frm);
+    pthread_mutex_destroy(&d.dmu); pthread_mutex_destroy(&d.mu);
+    printf("AAC %u channels: seek / repeated Flush restarts with the original PCM and frame count\n", ch);
+}
 // At a window change each packet leaves with (previous blocksize + its blocksize) / 4 samples. With blocksizes 64 / 256, stb_vorbis gives 176 and 32 for a long window before a short one and the short one,
 // where the specification has 128 and 80. Samples kept across a change do not survive a Flush
 static void vorbis_window_change(void) {
@@ -149,6 +289,7 @@ static void *buffer_data(const void *buf) { return (void *)((const test_buffer *
 static size_t buffer_size(const void *buf) { return ((const test_buffer *)buf)->used; }
 static size_t buffer_capacity(const void *buf) { return sizeof ((const test_buffer *)buf)->bytes; }
 static void unused_export(void) { abort(); }
+module_t *module_of(const void *p) { (void)p; return NULL; }
 static int exports_const, exports_mutable, mutable_lookups;
 void *guest_sym(const char *name) {
     static const struct { const char *modern, *early; void *fn; } getters[] = {
@@ -177,6 +318,8 @@ int main(void) {
     movie_buffer_exports();
     playing();
     vorbis_flush();
+    aac_output_capacity();
+    aac_flush(2); aac_flush(6);
     vorbis_window_change();
     vorbis_split();
     int w = 0, h = 0;
