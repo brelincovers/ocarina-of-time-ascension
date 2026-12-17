@@ -40,6 +40,9 @@ static int all_zero(id<MTLTexture> t) {
 
 int main(void) { @autoreleasepool {
     mtl_init(); void *mem = NULL; posix_memalign(&mem, 16384, 64 << 20); memset(mem, 0, 64 << 20);
+    CHECK(rh_limit_for_device(0) == RH_CAP, "unknown Metal working-set allowance retains the established ceiling");
+    CHECK(rh_limit_for_device(4ull << 30) == (128ull << 20), "idle heap memory scales down on a smaller device");
+    CHECK(rh_limit_for_device(32ull << 30) == RH_CAP, "a larger device keeps the established idle heap ceiling");
     pool_t pool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = mem, .size = 64 << 20};
     mtl_sub_begin();
     if (!sw_on(rh_mode())) {   // DM_NVN_RT_RECYCLE=0
@@ -95,7 +98,14 @@ int main(void) { @autoreleasepool {
     }
     unsigned before = waiting();
     CHECK(before == 3, "three heaps wait");
-    os_unfair_lock_lock(&g_rh_lk); for (unsigned i = 0; i < g_rh_n; i++) g_rh[i].t -= RH_IDLE_NS; os_unfair_lock_unlock(&g_rh_lk);
+    // A checked-out oldest heap leaves a conservative deadline. Rechecking it must retain younger heaps.
+    os_unfair_lock_lock(&g_rh_lk); atomic_store(&g_rh_next_trim, 0); os_unfair_lock_unlock(&g_rh_lk);
+    rh_trim();
+    CHECK(waiting() == before, "an expired lower bound alone does not evict a young heap");
+    os_unfair_lock_lock(&g_rh_lk);
+    for (unsigned i = 0; i < g_rh_n; i++) g_rh[i].t -= RH_IDLE_NS;
+    atomic_store(&g_rh_next_trim, 0);
+    os_unfair_lock_unlock(&g_rh_lk);
     mtl_sub_commit(); mtl_drain(); mtl_sub_begin();   // rh_trim
     CHECK(waiting() == 0 && g_rh_trimmed == before && g_rh_bytes == 0, "heaps that waited too long are freed when a submission begins");
     CHECK(!first_heap || !resident(first_heap), "and leave the residency set");
@@ -120,6 +130,15 @@ int main(void) { @autoreleasepool {
         mtl_tex_release(&s); settle();
         CHECK(waiting() == w0 + 1, "the object's later finalize frees nothing more");
     }
+    // A newly returned heap must wake the trim even when every waiting heap is young.
+    os_unfair_lock_lock(&g_rh_lk); uint64_t saved_limit = g_rh_limit; g_rh_limit = g_rh_bytes; os_unfair_lock_unlock(&g_rh_lk);
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new]; hd.size = 16384; hd.storageMode = MTLStorageModePrivate;
+    id<MTLHeap> extra = [g_dev newHeapWithDescriptor:hd]; CHECK(extra != nil, "the pressure test allocates its extra heap");
+    if (extra) { res_add(extra); rh_wait(extra); }
+    CHECK(atomic_load(&g_rh_next_trim) == 0, "exceeding the idle-byte budget requests an immediate trim");
+    rh_trim();
+    os_unfair_lock_lock(&g_rh_lk); BOOL within_budget = g_rh_bytes <= g_rh_limit; g_rh_limit = saved_limit; os_unfair_lock_unlock(&g_rh_lk);
+    CHECK(within_budget, "the over-budget trim frees enough young heaps");
     mtl_sub_commit(); mtl_drain(); free(mem);
     printf("t_rt_recycle: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

@@ -153,7 +153,7 @@ def check_tools(source, env):
     )["metal_macosx"]
     if locked in version:
         return []
-    if re.search(r"Apple metal version 32023\.925\b", version):
+    if re.search(r"Apple metal version 32023\.(?:925|928)\b", version):
         event("say", msg="Using the Ascension Xcode 27.3 Metal toolchain.")
         return ["--allow-other-metal"]
     raise InstallError("Select the Xcode 27.2 Metal toolchain or Ascension’s Xcode 27.3 toolchain.")
@@ -164,7 +164,7 @@ def install(candidate, destination, previous, version, revision, env, log):
     info = plist(candidate)
     if info.get("CFBundleIdentifier") != BUNDLE_ID or info.get("DMTitleID") != TITLE_ID or not info.get("DMChain"):
         raise InstallError("The generated app has an unexpected profile or shader chain.")
-    info.update(CFBundleShortVersionString=version["version"], CFBundleVersion=version["build"], DMCommit=revision)
+    info.update(CFBundleName=APP_NAME, CFBundleDisplayName=APP_NAME, CFBundleShortVersionString=version["version"], CFBundleVersion=version["build"], DMCommit=revision)
     (candidate / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
     run(["/usr/bin/codesign", "--force", "--sign", "-", candidate], env, log)
     run(["/usr/bin/codesign", "--verify", "--deep", "--strict", candidate], env, log)

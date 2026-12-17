@@ -151,26 +151,39 @@ static void thirty(void) {   // A 30 fps target runs the link at 30 Hz, except i
     test_game_fps = 60; link_sync(); CHECK("60 fps in a window: the 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
     g_link = nil; g_link_started = 0;
 }
-static void vrr120(void) {   // 60 fps in fullscreen on a variable-refresh screen at a multiple of 120 Hz takes the 120 Hz link (a frame every other tick); everything else keeps the 60 Hz one.
-    reset(); test_fullscreen = 0; test_variable_refresh = 1; test_screen_hz = 120; test_game_fps = 60; g_present_latency = 0; g_present_link_env = 0;
-    SilentDisplayLink *link = [SilentDisplayLink new]; g_link = link; g_link_started = 1;
-    link_sync(); CHECK("a window on a 120 Hz variable-refresh screen keeps the 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60 && mtl_link_rate() == 60);
+static void vrr120(void) {
+    reset(); test_fullscreen = 0; test_variable_refresh = 1; test_screen_hz = 120; test_game_fps = 60;
+    g_present_latency = 0; g_present_link_env = 0; g_fg_mode = -1;
+    SilentDisplayLink *link = [SilentDisplayLink new]; g_link = link; g_link_started = 1; g_link_rl = CFRunLoopGetCurrent();
+    link_sync(); CHECK("window keeps its link", g_link_mode == 1 && mtl_link_active());
     test_fullscreen = 1; link_sync();
-    CHECK("fullscreen on a 120 Hz variable-refresh screen takes the 120 Hz link", g_link_mode == 2 && link.preferredFrameRateRange.preferred == 120 && mtl_link_rate() == 120);
-    CHECK("the 120 Hz link leaves the requested mode as it was", g_dm_present_link == 1);
-    CHECK("the 120 Hz link keeps frame latency 2", link.preferredFrameLatency == 2);
-    CHECK("the screen is asked for the game's 60, so it can go to a fixed 60 Hz mode", test_match_fps == 60);
-    test_variable_refresh = 0; link_sync(); CHECK("fullscreen on a fixed-rate screen keeps the 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
-    test_variable_refresh = 1; test_screen_hz = 144; link_sync(); CHECK("a variable-refresh screen at 144 Hz keeps the 60 Hz link", g_link_mode == 1);
-    test_screen_hz = 0; link_sync(); CHECK("a screen of unknown rate keeps the 60 Hz link", g_link_mode == 1);
-    test_screen_hz = 240; link_sync(); CHECK("a variable-refresh screen at 240 Hz takes the 120 Hz link", g_link_mode == 2);
-    test_screen_hz = 120; g_present_link_env = 1; link_sync(); CHECK("DM_PRESENT_LINK=1 keeps the 60 Hz link in fullscreen", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
-    g_present_link_env = 0; link_sync(); CHECK("without DM_PRESENT_LINK the 120 Hz link again", g_link_mode == 2);
-    test_game_fps = 30; link_sync(); CHECK("30 fps in variable-refresh fullscreen keeps the 30 Hz link", g_link_mode == 3 && link.preferredFrameRateRange.preferred == 30 && test_match_fps == 30);
-    test_game_fps = 60; link_sync(); CHECK("back at 60 fps: the 120 Hz link", g_link_mode == 2);
-    test_fullscreen = 0; link_sync(); CHECK("leaving fullscreen: the 60 Hz link again", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60 && mtl_link_rate() == 60);
-    g_dm_present_link = 2; link_sync(); CHECK("DM_PRESENT_LINK=2 keeps the 120 Hz link in a window", g_link_mode == 2 && test_match_fps == 120);
-    g_dm_present_link = 1; test_screen_hz = 0; test_variable_refresh = 0; link_sync(); g_link = nil; g_link_started = 0;
+    CHECK("fullscreen goes host paced before framegen initialization", atomic_load(&g_vrr_no_link) && !mtl_link_active() && !g_link_mode);
+    CHECK("original requested mode retained", g_dm_present_link == 1);
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, false); g_link_started = 0;
+    CHECK("layer released after invalidation", link.invalidated && !g_link && !g_link_owns_layer);
+    test_game_fps = 30; g_fg_mode = 0; link_sync();
+    CHECK("plain 30 also uses host pacing", atomic_load(&g_vrr_no_link) && !g_link_started);
+    test_game_fps = 60; test_screen_hz = 240; link_sync();
+    CHECK("240 Hz variable refresh uses host pacing", atomic_load(&g_vrr_no_link));
+    test_screen_hz = 120; test_fullscreen = 0;
+    link = [SilentDisplayLink new]; g_link = link; g_link_started = g_link_owns_layer = 1;
+    link_sync(); CHECK("window resumes link", !atomic_load(&g_vrr_no_link) && mtl_link_active() && g_link_mode == 1);
+    test_fullscreen = 1; test_variable_refresh = 0; link_sync();
+    CHECK("fixed rate keeps the link", g_link_mode == 1 && mtl_link_active());
+    test_variable_refresh = 1; test_screen_hz = 144; link_sync();
+    CHECK("144 Hz keeps the link", g_link_mode == 1 && mtl_link_active());
+    test_screen_hz = 0; link_sync(); CHECK("unknown rate keeps the link", g_link_mode == 1);
+    test_screen_hz = 120; g_present_link_env = 1; link_sync(); CHECK("explicit 60 Hz respected", g_link_mode == 1);
+    g_dm_present_link = 2; link_sync(); CHECK("explicit 120 Hz respected", g_link_mode == 2 && test_match_fps == 120);
+    g_present_link_env = 0; g_dm_present_link = 1; g_fg_mode = 1; link_sync();
+    CHECK("interpolation keeps its pacing", !atomic_load(&g_vrr_no_link) && g_link_mode == 2);
+    g_fg_mode = 0; test_fullscreen = 0; test_screen_hz = 0; test_variable_refresh = 0; link_sync(); g_link = nil; g_link_started = 0;
+    CHECK("4K panel caps 5K backing at 4K", front_mac_drawable_scale(1,1,5120,2880,3840,2160) == 0.75);
+    CHECK("native 16:10 preserved", front_mac_drawable_scale(1,1,2560,1600,2560,1600) == 1);
+    CHECK("rotated screen", front_mac_drawable_scale(1,1,2880,5120,2160,3840) == 0.75);
+    CHECK("window unchanged", front_mac_drawable_scale(0,1,5120,2880,3840,2160) == 1);
+    CHECK("non-HiDPI unchanged", front_mac_drawable_scale(1,0,5120,2880,3840,2160) == 1);
+    CHECK("missing size unchanged", front_mac_drawable_scale(1,1,5120,2880,0,0) == 1);
 }
 static void metal_lifecycle(void) {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();

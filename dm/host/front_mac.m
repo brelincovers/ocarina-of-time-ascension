@@ -10,9 +10,11 @@
 // Each controller is a player of its own (local co-op): the first one connected is player 1, together with the keyboard, the next player 2, and so on up to 8 (pad_slots.h);
 // DM_PAD_MERGE=1 merges every controller into player 1 instead, DM_KBD_PLAYER=own makes the keyboard player 1 on its own, with the controllers from player 2 on.
 #import <Cocoa/Cocoa.h>
+#import <IOKit/graphics/IOGraphicsTypes.h>
+#include "ascension_display.h"
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
-#import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <GameController/GameController.h>
 #include "dm.h"
 #include "audio_control.h"
@@ -73,57 +75,84 @@ static _Atomic int g_screen_fps;   // the window's screen's maximumFramesPerSeco
 int front_screen_max_fps(void) { return g_screen_fps; }
 static _Atomic CGDirectDisplayID g_screen_id;   // the window's screen (screen_refresh); 0 until the window is up, then the main display stands in
 
-// Frame generation observes the window display without acquiring drawables or changing
-// the present path. CoreVideo's output host timestamps predict display opportunities;
-// only Metal drawable callbacks establish that a picture was actually displayed.
-// Keep this observer off for ordinary rendering. In particular maximumFramesPerSecond
-// is a capability, not a deadline (a ProMotion display may run below its maximum).
-static pthread_mutex_t g_fg_display_lifetime = PTHREAD_MUTEX_INITIALIZER;
+// Frame generation observes the window display without acquiring drawables. Only a
+// drawable's presentation callback establishes that a picture actually appeared.
+static CADisplayLink *g_fg_display_link;     // owned by the AppKit main thread
+static CGDirectDisplayID g_fg_display_id;
 static pthread_mutex_t g_fg_display_sample = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic(CVDisplayLinkRef) g_fg_display_link;
-static CGDirectDisplayID g_fg_display_id;   // under lifetime lock
 static double g_fg_display_target, g_fg_display_period, g_fg_display_sample_time;
-static uint64_t g_fg_display_previous_host;   // under sample lock
-static uint64_t g_fg_display_epoch = 1;       // under sample lock; never zero
+static double g_fg_display_previous_target;
+static BOOL g_fg_stable_period;
+static void *g_fg_sample_source;            // identity only, protected by g_fg_display_sample
+static uint64_t g_fg_display_epoch = 1;     // under sample lock; never zero
 static void fg_display_new_epoch(void) { if (!++g_fg_display_epoch) ++g_fg_display_epoch; }
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-static CVReturn fg_display_tick(CVDisplayLinkRef link, const CVTimeStamp *now,
-                               const CVTimeStamp *output, CVOptionFlags in_flags,
-                               CVOptionFlags *out_flags, void *context) {
-    (void)now; (void)in_flags; (void)out_flags; (void)context;
-    if (!output || !(output->flags & kCVTimeStampHostTimeValid) ||
-        !output->hostTime || link != atomic_load(&g_fg_display_link)) return kCVReturnSuccess;
-    double frequency = CVGetHostClockFrequency();
-    if (!(frequency > 0)) return kCVReturnSuccess;
-    // Anchor to the clock used by presentedTime and the scheduler. Subtract host ticks
-    // as floating point to avoid unsigned underflow when a callback is delivered late.
-    uint64_t host_now = CVGetCurrentHostTime();
-    double sample_time = CACurrentMediaTime();
-    double target = sample_time + ((double)output->hostTime - (double)host_now) / frequency;
+static void fg_display_reset_samples(void) {
     pthread_mutex_lock(&g_fg_display_sample);
-    if (link == atomic_load(&g_fg_display_link)) {
-        double period = output->hostTime > g_fg_display_previous_host && g_fg_display_previous_host ?
-            (output->hostTime - g_fg_display_previous_host) / frequency : 0;
-        g_fg_display_previous_host = output->hostTime;
-        // Require two successive target timestamps; never manufacture a period from
-        // the panel's advertised maximum. A skipped/late callback makes this sample
-        // unavailable until cadence is observed again.
-        if (period >= 1.0 / 360.0 && period <= 1.0 / 20.0 &&
-            target > sample_time && target - sample_time <= 2 * period) {
-            if (g_fg_display_period > 0 && fabs(period-g_fg_display_period) > 0.0005) fg_display_new_epoch();
-            g_fg_display_target = target;
-            g_fg_display_period = period;
-            g_fg_display_sample_time = sample_time;
-        } else {
-            if (g_fg_display_period > 0) fg_display_new_epoch();
-            g_fg_display_target = g_fg_display_period = g_fg_display_sample_time = 0;
-        }
+    g_fg_sample_source = (__bridge void *)g_fg_display_link;
+    fg_display_new_epoch();
+    g_fg_display_target = g_fg_display_period = g_fg_display_sample_time = 0;
+    g_fg_display_previous_target = 0;
+    g_fg_stable_period = NO;
+    pthread_mutex_unlock(&g_fg_display_sample);
+}
+
+// The menu and live window resizes can occupy AppKit's main thread. Observe display time
+// on a dedicated run loop only when interpolation has been requested.
+static NSThread *fg_display_thread(void) {
+    static NSThread *thread;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        thread = [[NSThread alloc] initWithBlock:^{ @autoreleasepool {
+            NSRunLoop *loop = NSRunLoop.currentRunLoop;
+            [loop addPort:[NSPort port] forMode:NSDefaultRunLoopMode];
+            [loop run];
+        } }];
+        thread.name = @"Ascension display timing";
+        thread.qualityOfService = NSQualityOfServiceUserInteractive;
+        [thread start];
+    });
+    return thread;
+}
+
+@interface DmFrameCadence : NSObject
++ (void)observe:(CADisplayLink *)link;
++ (void)attach:(CADisplayLink *)link;
++ (void)detach:(CADisplayLink *)link;
+@end
+@implementation DmFrameCadence
++ (void)attach:(CADisplayLink *)link {
+    [link addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+}
++ (void)detach:(CADisplayLink *)link { [link invalidate]; }
++ (void)observe:(CADisplayLink *)link {
+    // Both values are Core Animation host seconds, also used by Metal's presentedTime.
+    double target = link.targetTimestamp, sampled = CACurrentMediaTime();
+    pthread_mutex_lock(&g_fg_display_sample);
+    if (g_fg_sample_source != (__bridge void *)link) { pthread_mutex_unlock(&g_fg_display_sample); return; }
+    double period = target - link.timestamp;
+    double elapsed = target - g_fg_display_previous_target;
+    // AppKit supplies both ends of the display interval. A missed callback on a 120 Hz
+    // panel is two ticks at 120 Hz, not evidence that the panel switched to 60 Hz.
+    BOOL adjacent = fabs(elapsed - period) <= 0.0005;
+    BOOL skipped_one = g_fg_stable_period && fabs(period - g_fg_display_period) <= 0.0005 &&
+                       fabs(elapsed - 2 * period) <= 0.0005;
+    g_fg_display_previous_target = target;
+    if ((adjacent || skipped_one) && period >= 1.0 / 360.0 && period <= 1.0 / 20.0 &&
+        target > sampled && target - sampled <= 2 * period) {
+        g_fg_stable_period = g_fg_display_period > 0 && fabs(period - g_fg_display_period) <= 0.0005;
+        if (g_fg_display_period > 0 && !g_fg_stable_period) fg_display_new_epoch();
+        g_fg_display_target = target;
+        g_fg_display_period = period;
+        g_fg_display_sample_time = sampled;
+    } else {
+        if (g_fg_display_period > 0) fg_display_new_epoch();
+        g_fg_stable_period = NO;
+        g_fg_display_target = g_fg_display_period = g_fg_display_sample_time = 0;
     }
     pthread_mutex_unlock(&g_fg_display_sample);
-    return kCVReturnSuccess;
 }
+@end
 
 int front_framegen_timing_epoch(double *next_target, double *refresh_period, uint64_t *epoch) {
     if (!next_target || !refresh_period || !epoch) return 0;
@@ -132,12 +161,13 @@ int front_framegen_timing_epoch(double *next_target, double *refresh_period, uin
     pthread_mutex_lock(&g_fg_display_sample);
     double target = g_fg_display_target, period = g_fg_display_period;
     double sampled = g_fg_display_sample_time;
-    int active = atomic_load(&g_fg_display_link) != NULL;
     uint64_t observed_epoch = g_fg_display_epoch;
     pthread_mutex_unlock(&g_fg_display_sample);
     double now = CACurrentMediaTime();
-    if (!active || !(period > 0) || !(sampled > 0) || now < sampled ||
-        now - sampled > 2 * period || target <= now || target - now > 2 * period) return 0;
+    if (!(period > 0) || !(sampled > 0) || now < sampled || now - sampled > 2 * period) return 0;
+    // ProMotion can change phase between callbacks. Admit only a future timestamp
+    // supplied by the display link; an expired observation is unavailable.
+    if (target <= now || target - now > 2 * period) return 0;
     *next_target = target;
     *refresh_period = period;
     *epoch = observed_epoch;
@@ -147,57 +177,33 @@ int front_framegen_timing(double *next_target, double *refresh_period) {
     uint64_t epoch; return front_framegen_timing_epoch(next_target, refresh_period, &epoch);
 }
 
-static void fg_display_stop_locked(void) {
-    CVDisplayLinkRef link = atomic_exchange(&g_fg_display_link, NULL);
-    if (link) { CVDisplayLinkStop(link); CVDisplayLinkRelease(link); }
-    g_fg_display_id = 0;
-    pthread_mutex_lock(&g_fg_display_sample);
-    fg_display_new_epoch();
-    g_fg_display_target = g_fg_display_period = g_fg_display_sample_time = 0;
-    g_fg_display_previous_host = 0;
-    pthread_mutex_unlock(&g_fg_display_sample);
+// Screen changes and the application termination delegate run on the main thread.
+static void fg_display_replace(CADisplayLink *link, CGDirectDisplayID display) {
+    CADisplayLink *old = g_fg_display_link;
+    g_fg_display_link = link;
+    g_fg_display_id = display;
+    fg_display_reset_samples();
+    if (old) [DmFrameCadence performSelector:@selector(detach:) onThread:fg_display_thread() withObject:old waitUntilDone:NO];
+    if (link) [DmFrameCadence performSelector:@selector(attach:) onThread:fg_display_thread() withObject:link waitUntilDone:NO];
 }
-static void fg_display_shutdown(void) {
-    pthread_mutex_lock(&g_fg_display_lifetime);
-    fg_display_stop_locked();
-    pthread_mutex_unlock(&g_fg_display_lifetime);
-}
-static void fg_display_sync(CGDirectDisplayID display) {   // main thread
+static void fg_display_shutdown(void) { fg_display_replace(nil, 0); }
+static void fg_display_sync(NSScreen *screen) {
     const char *requested = getenv("DM_FRAMEGEN");
-    if (!requested || atoi(requested) <= 0) return;
-    static int registered;
-    if (!registered) { atexit(fg_display_shutdown); registered = 1; }
-    pthread_mutex_lock(&g_fg_display_lifetime);
-    if (display == g_fg_display_id && atomic_load(&g_fg_display_link)) {
-        // A same-display notification can be a refresh-mode change. Require new
-        // targets before admission rather than serving a prediction from the old mode.
-        pthread_mutex_lock(&g_fg_display_sample);
-        fg_display_new_epoch();
-        g_fg_display_target = g_fg_display_period = g_fg_display_sample_time = 0;
-        g_fg_display_previous_host = 0;
-        pthread_mutex_unlock(&g_fg_display_sample);
-        pthread_mutex_unlock(&g_fg_display_lifetime);
+    if (!requested || atoi(requested) <= 0 || !screen) {
+        if (g_fg_display_link) fg_display_shutdown();
         return;
     }
-    fg_display_stop_locked();
-    CVDisplayLinkRef link = NULL;
-    CVReturn status = display ? CVDisplayLinkCreateWithCGDisplay(display, &link) : kCVReturnInvalidDisplay;
-    if (status == kCVReturnSuccess) status = CVDisplayLinkSetOutputCallback(link, fg_display_tick, NULL);
-    if (status == kCVReturnSuccess) {
-        atomic_store(&g_fg_display_link, link);
-        status = CVDisplayLinkStart(link);
+    CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if (g_fg_display_link && display == g_fg_display_id) {
+        // A notification on the same screen can mean the refresh mode changed.
+        fg_display_reset_samples();
+        return;
     }
-    if (status == kCVReturnSuccess) {
-        g_fg_display_id = display;
-        LOG("frame generation: observing display %u output timestamps", display);
-    } else {
-        atomic_store(&g_fg_display_link, NULL);
-        if (link) CVDisplayLinkRelease(link);
-        LOG("frame generation: display timing unavailable (%d); ordinary rendering remains available", status);
-    }
-    pthread_mutex_unlock(&g_fg_display_lifetime);
+    CADisplayLink *link = [screen displayLinkWithTarget:DmFrameCadence.class selector:@selector(observe:)];
+    fg_display_replace(link, link ? display : 0);
+    if (!link) { LOG("frame generation: display timing unavailable"); return; }
+    LOG("frame generation: observing display %u with AppKit", display);
 }
-#pragma clang diagnostic pop
 
 int front_display_pixels(int *w, int *h) {
     CGDirectDisplayID id = g_screen_id; CGDisplayModeRef m = CGDisplayCopyDisplayMode(id ? id : CGMainDisplayID()); if (!m) return 0;
@@ -207,12 +213,33 @@ int front_display_pixels(int *w, int *h) {
 }
 static _Atomic int g_screen_variable_refresh;
 int front_screen_variable_refresh(void) { return g_screen_variable_refresh; }
+static CGSize screen_native_pixels(NSScreen *screen) {
+    CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if (!display) return CGSizeZero;
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES});
+    if (!modes) return CGSizeZero;
+    CGSize size = CGSizeZero;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        if (!(CGDisplayModeGetIOFlags(mode) & kDisplayModeNativeFlag)) continue;
+        CGSize px = CGSizeMake(CGDisplayModeGetPixelWidth(mode), CGDisplayModeGetPixelHeight(mode));
+        if (px.width * px.height > size.width * size.height) size = px;
+    }
+    CFRelease(modes);
+    // Match the orientation AppKit uses for a rotated screen.
+    if ((screen.frame.size.width < screen.frame.size.height) != (size.width < size.height))
+        size = CGSizeMake(size.height, size.width);
+    return size;
+}
+
+static CGSize g_native_pixels;   // AppKit main thread only, refreshed on screen changes
 static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabilities of the current screen and mode, including a mode change without moving the window
     if (!screen) return;
+    g_native_pixels = screen_native_pixels(screen);
     g_screen_fps = (int)screen.maximumFramesPerSecond;
     g_screen_id = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
     g_screen_variable_refresh = screen.minimumRefreshInterval > 0 && screen.maximumRefreshInterval > screen.minimumRefreshInterval;
-    fg_display_sync(g_screen_id);
+    fg_display_sync(screen);
 }
 static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
 // The software keyboard input box is up (front_text_input). The game window is not key then, which is not a focus change the game should see: on hardware the inline keyboard is drawn inside
@@ -251,6 +278,9 @@ static void screen_match_apply(void) {   // main thread: on a new frame rate, on
     CGDirectDisplayID id = scr ? [scr.deviceDescription[@"NSScreenNumber"] unsignedIntValue] : kCGNullDirectDisplay;
     if (g_match_orig && (!full || id != g_match_id)) screen_match_restore(id == g_match_id);
     if (off || !full || want <= 0 || !scr) return;
+    // Keep ProMotion active. Explicit fixed-rate matching continues to win.
+    if (!getenv("DM_SCREEN_MATCH") && asc_host_pacing(full, g_screen_variable_refresh, g_screen_fps, want,
+            getenv("DM_PRESENT_LINK") != NULL, 0)) return;
     CGDisplayModeRef cur = CGDisplayCopyDisplayMode(id);
     if (!cur) return;
     double hz = mode_hz(cur);
@@ -903,7 +933,10 @@ static void set_performance_hud(BOOL visible) {
     NSSize px = [self convertSizeToBacking:self.bounds.size]; if (px.width < 1 || px.height < 1) return;
     uint64_t value = front_pack_pixels((int)llround(px.width), (int)llround(px.height));
     atomic_store(&g_content_pixels, value);
-    atomic_store(&g_drawable_pixels, value);
+    double factor = front_mac_drawable_scale((self.window.styleMask & NSWindowStyleMaskFullScreen) != 0,
+        l.contentsScale > 1, px.width, px.height, g_native_pixels.width, g_native_pixels.height);
+    if (factor < 1) px = CGSizeMake(fmax(1, round(px.width * factor)), fmax(1, round(px.height * factor)));
+    atomic_store(&g_drawable_pixels, front_pack_pixels((int)px.width, (int)px.height));
     if (!CGSizeEqualToSize(l.drawableSize, px)) {
         l.drawableSize = px; LOG("front end: drawable %.0fx%.0f (usable game view)", px.width, px.height);
     }

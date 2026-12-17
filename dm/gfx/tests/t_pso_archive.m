@@ -597,6 +597,16 @@ static void app_folder_claim(void) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
+    // Read-only verification of the prewarm files after packaging. Skip the game and the user's cache.
+    if (argc == 4 && !strcmp(argv[1], "--check-bundle")) {
+        g_dev = MTLCreateSystemDefaultDevice();
+        if (!g_dev || setenv("DM_PSO_BUNDLE", argv[2], 1)) return 2;
+        NSMutableArray *unindexed = [NSMutableArray array];
+        pso_bundle_open_prewarm(unindexed);
+        printf("Bundled prewarm archives %lu, unindexed %lu, indexed bases %llu\n",
+               (unsigned long)g_prewarm_files, (unsigned long)unindexed.count, (unsigned long long)g_arch_ix.n);
+        return !g_arch_ix.n || unindexed.count || !g_prewarm_files || g_prewarm_files != strtoul(argv[3], NULL, 10);
+    }
     if (!mkdtemp(archive_cache_root)) abort();
     atexit(archive_cache_cleanup);
     NSString *cache_path = [@(archive_cache_root) stringByAppendingPathComponent:@"com.apple.gpuarchiver"];

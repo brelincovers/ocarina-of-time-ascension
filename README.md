@@ -2,6 +2,17 @@
 
 An Apple silicon build of the Switch 2 edition, based on [nxnative](https://github.com/seedds/nxnative). [Read the plain-text project summary](ASCENSION.txt).
 
+## Ascension 1.4 · build 6
+
+This release keeps the 1.3 app identity, settings and save location. It brings over the December
+test build’s display timing and render-target recycling. Fullscreen output respects the panel’s
+native pixel dimensions in scaled Retina modes. Plain 30 and 60 fps playback on ProMotion
+uses host timing. Frame generation retains its existing hardware and aspect checks.
+
+The v131072 profile adds 4,032 compatible prewarm entries from nxnative 87100a3e3.
+It keeps the original 16,687 entries and the matching 30f68cc57128 shader toolchain.
+The local installer builds from your own NUP. A different GPU can prepare different archives.
+
 ## Install Ocarina of Time Ascension on a Mac
 
 1. [Download Ascension Installer](dm/mac/ascension-installer/Ascension-Installer.zip?raw=true), unzip it, and open **Ascension Installer.app**.
