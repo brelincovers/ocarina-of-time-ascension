@@ -280,6 +280,40 @@ static inline uint64_t dm_fg_work_deadline(uint64_t generated, uint64_t now,
     return warm < 2 && generated < now+period ? now+period : generated;
 }
 
+// Cold 1080p startup is three non-presentable frames. Limit new trials
+// to once per second at the native cap. A completed capture is prerequisite
+// to the first interpolation, and a completed interpolation to the probe.
+// The caller verifies device, dimensions, epoch and consecutive frame IDs.
+enum { DM_FG_COLD_NONE, DM_FG_COLD_CAPTURE, DM_FG_COLD_INTERPOLATE, DM_FG_COLD_PROBE };
+static inline int dm_fg_cold_stage(const dm_fg_admission *a, uint64_t frame,
+                                    uint64_t started, int captured, int warm) {
+    if (!a || !frame || warm < 0 || warm > 1 || a->queued_real_frames ||
+        a->target_period_ns != 33333333 || dm_fg_distance(a->display_interval_ns,16666667)>500000 ||
+        dm_fg_admit(a) != DM_FG_GPU_BUDGET || a->sample_has_generation != warm ||
+        a->sample_is_same_generated_path != warm || (!warm && a->additional_gpu_ns > 11500000))
+        return DM_FG_COLD_NONE;
+    int stage = DM_FG_COLD_CAPTURE;
+    if (!captured) {
+        if (warm || (started && (frame <= started || frame-started < 30))) return DM_FG_COLD_NONE;
+    } else {
+        if (!started || frame <= started || frame-started != (uint64_t)warm+1) return DM_FG_COLD_NONE;
+        stage = warm ? DM_FG_COLD_PROBE : DM_FG_COLD_INTERPOLATE;
+    }
+    // Offscreen M1 Pro FI-only p99 9.12 ms. Allow for motion and depth.
+    // A capture does no FI, but require plausible headroom for the next
+    // frame. Probe includes the prior FI in its sample plus one upscale.
+    dm_fg_admission hidden = *a;
+    hidden.additional_gpu_ns = warm ? 0 : captured ? 9750000 : 8500000;
+    hidden.excluded_gpu_ns = 750000 + (warm ? 1250000 : 0); // native present margin
+    // No prefix credit or reserved intermediate tick needed. Check both
+    // sustained cost and readiness before the native warmup deadline.
+    uint64_t overhead = hidden.additional_gpu_ns + hidden.excluded_gpu_ns;
+    if (hidden.sample_total_ns > hidden.target_period_ns ||
+        !dm_fg_remaining_ready(a->now_ns,a->now_ns,hidden.sample_total_ns+overhead,1,
+                               &hidden.predicted_ready_ns)) return DM_FG_COLD_NONE;
+    return dm_fg_admit(&hidden) == DM_FG_ADMIT ? stage : DM_FG_COLD_NONE;
+}
+
 // A narrow miss after a measured interpolation can still afford the
 // genuine colour/depth copy. Retain the entire measured GPU cost (including
 // interpolation), omit only the extra passes we will skip, and keep 1 ms

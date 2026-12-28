@@ -137,6 +137,28 @@ int main(void) { @autoreleasepool {
         g_up_idle_slot[0].used_ns = now;
         up_idle_sweep(now + 11*sec, 10*sec, 1);
         CHECK(g_up_slot_blk[0].length == UP_SLOT_BLOCK, "small primary stays hot");
+
+        // A one-off spill after a small first texture should pay for the
+        // next primary without a second 32 MiB allocation in this slot.
+        mtl_sub_begin();
+        upload_batch(EDGE, 1);
+        upload_batch(EDGE, 1);
+        up_begin();
+        copy_upload(EDGE);
+        copy_upload(LARGE);
+        up_flush();
+        finish();
+        id<MTLBuffer> spill = g_up_slot_over[0];
+        CHECK(spill && g_up_slot_blk[0].length == UP_SLOT_BLOCK, "burst used the overflow beside the small primary");
+        mtl_sub_begin();
+        upload_batch(EDGE, 1);
+        upload_batch(EDGE, 1);
+        uint64_t allocated = g_up_blocks_new, held = atomic_load(&g_up_slot_held_bytes);
+        upload_batch(EDGE, 1);
+        finish();
+        CHECK(g_up_slot_blk[0] == spill && !g_up_slot_over[0], "completed overflow becomes the sole primary");
+        CHECK(g_up_blocks_new == allocated && atomic_load(&g_up_slot_held_bytes) == held - UP_SLOT_BLOCK,
+              "promotion avoids allocation and accounts for the retired small block");
     }
 
     const uint8_t *bytes = output.contents;

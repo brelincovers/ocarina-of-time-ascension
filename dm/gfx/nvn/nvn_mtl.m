@@ -7328,6 +7328,15 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
         size_t demand = up_reuse() ? MAX(need, g_up_slot_want[g_up_cur_slot]) : need;
         size_t want = up_slot_block_size(demand);
         if (*sb && (*sb).length < want) { defer_obj_release(*sb); *sb = nil; up_slot_held_sync(); }   // the slot's previous batch has finished (up_begin waited for it)
+        // up_begin waited for this slot's last upload. When a small primary
+        // needs to grow to 32 MiB, reuse its already-resident overflow first.
+        // Clear the second owner so a later spill cannot alias this batch.
+        if (!*sb && want == UP_BLOCK_SIZE && up_reuse() && g_up_slot_over[g_up_cur_slot]) {
+            *sb = g_up_slot_over[g_up_cur_slot];
+            g_up_slot_over[g_up_cur_slot] = nil;
+            g_up_idle_slot[g_up_cur_slot].overflow_ns = 0;
+            // Moving between roles leaves the slot's total held bytes unchanged.
+        }
         if (!*sb) { *sb = [g_dev newBufferWithLength:want options:MTLResourceStorageModePrivate]; if (!*sb) MDIE("failed to create the swizzled-upload staging block %#zx", want); res_add(*sb); g_up_blocks_new++; up_slot_held_sync(); }
         g_up_block = *sb; g_up_block_size = (*sb).length; g_up_block_off = 0;
         g_up_staging_bytes += (*sb).length;
@@ -22729,7 +22738,7 @@ static NSString *mesh_priority_path(NSString *path) {
     return [path stringByAppendingString:@".slow-mesh-" DMSH_CHAIN];
 }
 static void mesh_priority_note(int archived, uint64_t ns, const char *task, const char *hex) {
-    if (!archived || ns < 33333334ull || !mesh_priority_on()) return;
+    if (!archived || ns < 6000000ull || !mesh_priority_on()) return;
     NSString *row = [NSString stringWithFormat:@"M\t%s\t%s", task, hex];
     os_unfair_lock_lock(&g_mesh_priority_lock);
     if (!g_mesh_priority) g_mesh_priority = [NSMutableOrderedSet orderedSet];
@@ -22773,14 +22782,25 @@ static NSArray<NSString *> *mesh_priority_read(NSString *path) {
 static void mesh_priority_save(NSString *path) {
     if (!path.length || !mesh_priority_on()) return;
     os_unfair_lock_lock(&g_mesh_priority_lock);
-    NSMutableOrderedSet<NSString *> *pending = [g_mesh_priority mutableCopy];
+    NSArray<NSString *> *ranked = g_mesh_priority.array;
+    NSUInteger severe = 0;
+    while (severe < ranked.count && g_mesh_priority_ns[severe] >= 33333334ull) severe++;
     g_mesh_priority = nil;
     os_unfair_lock_unlock(&g_mesh_priority_lock);
-    if (!pending.count) return;
-    for (NSString *row in mesh_priority_read(path)) {
+    if (!ranked.count) return;
+    // Several 6–12 ms archive lookups can pile up on the same frame.
+    // Only fill vacant hints with those. Prior hints have no saved timing
+    // and may represent much longer stalls. Keep the existing 16-row cap.
+    NSMutableOrderedSet<NSString *> *pending = [NSMutableOrderedSet orderedSet];
+    for (NSUInteger i=0; i<severe; i++) [pending addObject:ranked[i]];
+    NSArray<NSString *> *saved = mesh_priority_read(path);
+    for (NSString *row in saved) {
         if (pending.count == MESH_PRIORITY_MAX) break;
         [pending addObject:row];
     }
+    for (NSUInteger i=severe; i<ranked.count && pending.count<MESH_PRIORITY_MAX; i++)
+        [pending addObject:ranked[i]];
+    if ([pending.array isEqualToArray:saved]) return;
     NSString *text = [[pending.array componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
     if (![text writeToFile:mesh_priority_path(path) atomically:YES encoding:NSUTF8StringEncoding error:nil])
         MLOG("mesh priority: could not save optional local hints");

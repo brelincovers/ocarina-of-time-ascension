@@ -19,7 +19,53 @@ static dm_fg_admission good(void) {
     };
 }
 
+static void cold_start(void) {
+    dm_fg_admission a = good();
+    a.deadline_ns = a.now_ns + a.target_period_ns;
+    a.additional_gpu_ns = 11500000;
+    a.excluded_gpu_ns = 1500000;
+    a.sample_total_ns = 24000000;
+    CHECK(dm_fg_admit(&a)==DM_FG_GPU_BUDGET, "display reserve still enforced at 24 ms");
+    CHECK(dm_fg_cold_stage(&a,801,0,0,0)==DM_FG_COLD_CAPTURE, "capture can start before interpolation fits");
+    CHECK(!dm_fg_cold_stage(&a,802,801,1,0), "24 ms baseline cannot afford FI");
+    CHECK(!dm_fg_cold_stage(&a,830,801,0,0), "aborted trial cools down");
+    CHECK(dm_fg_cold_stage(&a,831,801,0,0)==DM_FG_COLD_CAPTURE, "retry after one second");
+    a.sample_total_ns = 25000000;
+    CHECK(!dm_fg_cold_stage(&a,831,801,0,0), "avoid allocation on heavy scene");
+    a.sample_total_ns = 22833333;
+    CHECK(dm_fg_cold_stage(&a,802,801,1,0)==DM_FG_COLD_INTERPOLATE, "first hidden FI fits");
+    CHECK(!dm_fg_cold_stage(&a,803,801,1,0), "no skipped history");
+    CHECK(!dm_fg_cold_stage(&a,802,801,1,1), "missing previous FI");
+    a.queued_real_frames = 1;
+    CHECK(!dm_fg_cold_stage(&a,802,801,1,0), "native queue pressure blocks startup");
+    a.queued_real_frames = 0;
+    a.cadence_valid = 0;
+    CHECK(!dm_fg_cold_stage(&a,802,801,1,0), "lost display epoch");
+    a.cadence_valid = 1;
+    a.display_interval_ns = 8333333;
+    CHECK(!dm_fg_cold_stage(&a,802,801,1,0), "other refresh path unchanged");
+    a.display_interval_ns = 16666667;
+    a.sample_end_ns = 1;
+    CHECK(!dm_fg_cold_stage(&a,802,801,1,0), "stale sample");
+    a.sample_end_ns = a.now_ns-1000000;
+    a.additional_gpu_ns++;
+    CHECK(!dm_fg_cold_stage(&a,802,801,1,0), "honour expensive measured generation");
+    a.additional_gpu_ns = 0;
+    a.sample_has_generation = a.sample_is_same_generated_path = 1;
+    a.excluded_gpu_ns = 2750000;
+    a.sample_total_ns = 31333333;
+    CHECK(dm_fg_cold_stage(&a,803,801,1,1)==DM_FG_COLD_PROBE, "hidden scaled measurement fits");
+    CHECK(!dm_fg_cold_stage(&a,803,801,1,2), "never relax a displayable frame");
+    CHECK(!dm_fg_cold_stage(&a,803,801,0,1), "missing capture");
+    a.sample_total_ns++;
+    CHECK(!dm_fg_cold_stage(&a,803,801,1,1), "retain native present margin");
+    a.sample_total_ns = 31000000;
+    a.deadline_ns = a.now_ns+32000000;
+    CHECK(!dm_fg_cold_stage(&a,803,801,1,1), "never overrun a shorter deadline");
+}
+
 static void admission(void) {
+    cold_start();
     CHECK(dm_fg_sample_due(1,0,100,0), "first scaled opportunity");
     CHECK(!dm_fg_sample_due(15,16,1999999999,1000000000), "cost window still current");
     CHECK(dm_fg_sample_due(15,16,2000000000,1000000000), "refresh after sparse generation");

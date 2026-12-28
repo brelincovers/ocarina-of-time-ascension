@@ -189,8 +189,26 @@ static int open_mesh_run(NSString *list) {
            [mixed containsString:@"M\t285\n"] && ![mixed containsString:@"M\t284\n"]);
     pso_skey exact; pso_skey_from(&mk, ms, fs, 0, NULL, &exact); pso_skey_hex(&exact, hex);
     mesh_priority_note(0, 80000000, "warm-ts", hex);
-    mesh_priority_note(1, 33333333, "warm-ts", hex);
+    mesh_priority_note(1, 5999999, "warm-ts", hex);
     EXPECT("cold compile and fast hit ignored", 0, g_mesh_priority.count);
+    NSString *burst = [missing stringByAppendingString:@".burst"];
+    put(mesh_priority_path(burst), [NSString stringWithFormat:@"M\tprevious-ts\t%s\n", hex]);
+    mesh_priority_note(1, 6000000, "burst-ts", hex);
+    mesh_priority_note(1, 9000000, "second-ts", hex);
+    mesh_priority_note(1, 33333334, "late-ts", hex);
+    mesh_priority_save(burst);
+    NSArray<NSString *> *learned = mesh_priority_read(burst);
+    EXPECT("full frame hit precedes saved hints", 1, learned.count == 4 && [learned[0] hasPrefix:@"M\tlate-ts\t"]);
+    EXPECT("older hints precede medium hits", 1, learned.count == 4 && [learned[1] hasPrefix:@"M\tprevious-ts\t"]);
+    EXPECT("unused slots ranked by cost", 1, learned.count == 4 && [learned[2] hasPrefix:@"M\tsecond-ts\t"]);
+    for (int i=0; i<20; ++i) {
+        char task[24]; snprintf(task, sizeof task, "burst-%d", i);
+        mesh_priority_note(1, 33333333, task, hex);
+    }
+    mesh_priority_save(burst);
+    EXPECT("medium hits cannot evict saved keys", 1, mesh_priority_read(burst).count == MESH_PRIORITY_MAX &&
+           [mesh_priority_read(burst).firstObject hasPrefix:@"M\tlate-ts\t"]);
+    [NSFileManager.defaultManager removeItemAtPath:mesh_priority_path(burst) error:nil];
     mesh_priority_note(1, 154000000, "warm-ts", hex);
     mesh_priority_note(1, 86000000, "next-ts", hex);
     for (int i=0; i<20; ++i) {
