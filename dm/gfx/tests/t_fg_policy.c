@@ -436,6 +436,12 @@ static void gpu_budget(void) {
     CHECK(dm_fg_union_bound(27000000,27001000)==27000000,"rounding cannot reduce the estimate");
     dm_fg_probe p[3]={{3500000000,6810000},{3000000000,6602000},{2400000000,6912000}};
     int used=0;
+    CHECK(fabsf(dm_fg_source_delta(1000000,41000000,8,8,0)-.040f)<1e-6f,"source interval in seconds");
+    CHECK(fabsf(dm_fg_source_delta(1000000,26000000,8,8,0)-.025f)<1e-6f,"shorter source interval");
+    CHECK(dm_fg_source_delta(1000000,41000000,8,8,1)==1.f/30,"history reset");
+    CHECK(dm_fg_source_delta(1000000,41000000,8,9,0)==1.f/30,"changed epoch");
+    CHECK(dm_fg_source_delta(1000000,101000000,8,8,0)==1.f/30,"stale source");
+    CHECK(dm_fg_source_delta(41000000,1000000,8,8,0)==1.f/30,"non-monotonic source");
     dm_fg_probe hd[3]={{3500000000,9110000},{2900000000,9220000},{2200000000,9020000}};
     CHECK(dm_fg_route_reserve_ns(hd,5000000000,1,11500000,&used)==10220000 && used,"HD slowest plus one ms");
     CHECK(dm_fg_route_reserve_ns(hd,4000000000,1,11500000,&used)==9610000 && !used,"HD fresh unchanged");

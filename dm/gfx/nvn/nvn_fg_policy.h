@@ -394,6 +394,12 @@ static inline int dm_fg_capture_contiguous(uint64_t then, uint64_t now,
     return then && now > then && now - then < 100000000 && epoch && prior_epoch == epoch;
 }
 
+static inline float dm_fg_source_delta(uint64_t then, uint64_t now, uint64_t prior_epoch,
+                                       uint64_t epoch, int reset) {
+    if (reset || !dm_fg_capture_contiguous(then,now,prior_epoch,epoch)) return 1.0f/30.0f;
+    return (float)((now-then)*1e-9);
+}
+
 typedef enum {
     DM_FG_PENDING,
     DM_FG_PRESENTED,

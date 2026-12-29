@@ -146,10 +146,72 @@ static void snap_cases(tex_t *a, tex_t *b, tex_t *c) {
     CHECK("no g_pring textures were allocated across snapshot presents", pring_allocs == 0);
 }
 
+// Exercise an actual texture handoff to the generated display queue. A CPU-controlled
+// gate delays the producer. Reuse the same event and textures for a different picture
+// and a nonconsecutive attempt, so an old signal cannot satisfy the new dependency.
+static void generated_queue_case(id<MTLEvent> producer) {
+    id<MTL4CommandQueue> display = fg_display_queue(producer);
+    CHECK("generated: active external queue requires a producer event", producer && display && display == g_pq4 && display != g_q4);
+    CHECK("generated: no producer event falls back to the game queue", fg_display_queue(nil) == g_q4);
+    if (!producer || !display || display != g_pq4 || display == g_q4) return;
+    id<MTLSharedEvent> gate = [g_dev newSharedEvent], done = [g_dev newSharedEvent];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:8 height:8 mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> picture = [g_dev newTextureWithDescriptor:d];
+    d.storageMode = MTLStorageModeShared;
+    id<MTLTexture> output = [g_dev newTextureWithDescriptor:d];
+    id<MTLBuffer> bytes = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> uv = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
+    if (!gate || !done || !picture || !output || !bytes || !uv) { CHECK("generated: allocated handoff resources", 0); return; }
+    res_add(picture); res_add(output); res_add(bytes); res_add(uv); res_commit();
+    for (unsigned round = 1; round <= 2; round++) {
+        uint64_t attempt = round == 1 ? 7 : 135;
+        uint8_t *rgba = bytes.contents;
+        for (int i = 0; i < 64; i++) {
+            uint8_t v = (i % 8 < 4 ? 31 : 117) + 43 * round;
+            rgba[4*i] = rgba[4*i+1] = rgba[4*i+2] = v; rgba[4*i+3] = 255;
+        }
+        __attribute__((objc_precise_lifetime)) id<MTL4CommandAllocator> writer = [g_dev newCommandAllocator];
+        __attribute__((objc_precise_lifetime)) id<MTL4CommandAllocator> reader = [g_dev newCommandAllocator];
+        id<MTL4CommandBuffer> write_cb = [g_dev newCommandBuffer], read_cb = [g_dev newCommandBuffer];
+        if (!writer || !reader || !write_cb || !read_cb) { CHECK("generated: allocated handoff buffers", 0); break; }
+        [write_cb beginCommandBufferWithAllocator:writer];
+        id<MTL4ComputeCommandEncoder> blit_en = [write_cb computeCommandEncoder];
+        enc_b_copy_buffer_texture(blit_en, bytes, 0, 32, 256, MTLSizeMake(8, 8, 1), picture, 0, 0, MTLOriginMake(0, 0, 0));
+        [blit_en endEncoding]; cb_end(write_cb, nil);
+        [read_cb beginCommandBufferWithAllocator:reader];
+        int kind = present_encode_m4(read_cb, picture, output, NULL, uv, NULL);
+        cb_end(read_cb, nil);
+        CHECK("generated: production display pass encoded", kind == PRESENT_STANDARD);
+        if (kind != PRESENT_STANDARD) break;
+
+        pthread_mutex_lock(&g_res_commit_mu);
+        [g_q4 waitForEvent:gate value:round];
+        [g_q4 commit:&write_cb count:1];
+        [g_q4 signalEvent:producer value:attempt];
+        [display waitForEvent:producer value:attempt];
+        [display commit:&read_cb count:1];
+        [display signalEvent:done value:round];
+        pthread_mutex_unlock(&g_res_commit_mu);
+        BOOL early = [done waitUntilSignaledValue:round timeoutMS:25];
+        gate.signaledValue = round;   // always release the producer before checking results
+        CHECK("generated: held composition blocks its own display", !early);
+        BOOL finished = [done waitUntilSignaledValue:round timeoutMS:2000];
+        CHECK("generated: display completes after matching producer signal", finished);
+        if (!finished || early) exit(1);   // keep all live GPU resources intact on failure
+        uint8_t pixels[256];
+        [output getBytes:pixels bytesPerRow:32 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+        CHECK("generated: consumer read the current picture exactly", !memcmp(pixels, rgba, sizeof pixels));
+    }
+    res_remove(picture); res_remove(output); res_remove(bytes); res_remove(uv); res_commit();
+}
+
 static void auto_cases(tex_t *a, tex_t *b) {
     // Default auto mode on macOS: lazy g_pq4 creation only for NVN opaque fullscreen on an external display,
     // skipping built-in, windowed, composited, and external Vulkan/GL producers, and freeing g_pring on exit.
     CHECK("auto: g_pq4 is not created eagerly at mtl_init", g_pq4 == nil);
+    id<MTLEvent> producer = [g_dev newEvent];
+    CHECK("generated: initial route stays on game queue", producer && fg_display_queue(producer) == g_q4);
     g_test_layer.opaque = YES; g_test_fs = 0; g_test_builtin = 1;
     present_enqueue(a, 1. / 60, NULL, 0, 0, NULL); tick();
     CHECK("auto: windowed built-in stays on g_q4", presents_done() && g_pq4 == nil && g_pq_used_q4 == 1);
@@ -182,6 +244,7 @@ static void auto_cases(tex_t *a, tex_t *b) {
     CHECK("auto: game submission completes while external fullscreen present is held", mtl_wait(fence, 500000000ull));
     release_presents(ev);
     CHECK("auto: external fullscreen present completed", presents_done() && bad_pixels(ext_dr.texture, 50, 150) == 0);
+    generated_queue_case(producer);
     id<MTLTexture> pring_tex = nil;
     for (int k = 0; k < 3; k++) if (g_pring[k].tex) { pring_tex = g_pring[k].tex; break; }
     CHECK("auto: g_pring texture allocated and resident while active", pring_tex != nil && [g_res containsAllocation:pring_tex]);
@@ -190,6 +253,7 @@ static void auto_cases(tex_t *a, tex_t *b) {
     g_test_fs = 0;
     present_enqueue(b, 1. / 60, NULL, 0, 0, NULL); id<CAMetalDrawable> win_dr = tick();
     CHECK("auto: exiting fullscreen returned to g_q4", presents_done() && g_pq_used_q4 == 1 && bad_pixels(win_dr.texture, 100, 100) == 0);
+    CHECK("generated: idle external queue is bypassed after leaving fullscreen", g_pq4 && fg_display_queue(producer) == g_q4);
     int left = 0; for (int k = 0; k < 3; k++) left += g_pring[k].tex != nil;
     CHECK("auto: exiting fullscreen freed g_pring and removed it from residency", left == 0 && ![g_res containsAllocation:pring_tex]);
 
@@ -201,6 +265,7 @@ static void auto_cases(tex_t *a, tex_t *b) {
     CHECK("auto: re-entering external opaque fullscreen isolates g_q4 again", g_pq_used_q4 == 0 && mtl_wait(fence, 500000000ull));
     release_presents(ev);
     CHECK("auto: re-entered external fullscreen present completed cleanly", presents_done() && bad_pixels(re_dr.texture, 50, 150) == 0);
+    CHECK("generated: re-entered fullscreen uses active external queue", g_pq4 && fg_display_queue(producer) == g_pq4);
 }
 
 int main(int argc, char **argv) { @autoreleasepool {

@@ -96,6 +96,8 @@ static int g_fg_cold_device;
 static _Atomic uint64_t g_fg_snap_eligible_ns;
 static _Atomic uint64_t g_fg_early_requests, g_fg_ready_at_return, g_fg_residual_ns, g_fg_slack_ns;
 static _Atomic uint64_t g_fg_warm_samples;
+static _Atomic uint64_t g_fg_display_queue, g_fg_game_queue, g_fg_commit_late;
+static _Atomic uint64_t g_fg_start_delay_ns, g_fg_start_delay_n;
 static int g_fg_view, g_fg_flip, g_fg_pause = 1;
 static int g_fg_upto = 9;   // DM_FRAMEGEN_UPTO=<n>, to split the cost in play: 0 nothing drawn, 1 the three copies, 2 + motion pass, 3 + interpolation, 4 + second upscale, 5 + window picture (not shown), 9 all
 static float g_fg_soft;   // the real frame's upscale blends this share of a bilinear picture in (up_mfx_encode's soft); the generated frame's does the same (fg_comp)
@@ -106,6 +108,7 @@ static struct {
     unsigned win_next;
     uint64_t capture_ns, capture_epoch, last_recovery;
     double previous_vp[16];
+    id<MTLEvent> producer[FG_WIN];
     dm_fg_slot slot[FG_WIN]; double win_deadline[FG_WIN];
     dm_fg_pair pair, win_pair[FG_WIN];
     uint64_t attempt; double deadline; int reserved_slot;
@@ -408,7 +411,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
                      id<MTLTexture> __strong *scratch) {
     if (!asc_fg_on()) return;
     if (FG.gen_ready) { fg_finish(FG.attempt, DM_FG_REJECTED_UNAVAILABLE); FG.gen_ready = 0; }
-    if (dm_focus_now() != 1) { FG.prev_ok = FG.warm = 0; return; }
+    if (dm_focus_now() != 1) { atomic_store(&g_fg_snap_eligible_ns,0); FG.prev_ok = FG.warm = 0; return; }
     FG.hdr_matched = 0;
     atomic_store(&g_fg_hooked, 1);
     long f = (long)atomic_load(&g_cur_frame); NSUInteger ow = (NSUInteger)orr->width, oh = (NSUInteger)orr->height;
@@ -420,6 +423,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
               FG.cam[28], FG.cam[33], &cameraAspect, &vertical)
         : dm_fg_camera_shape_verified(cw, ch) && dm_fg_camera_shape_verified(ow, oh);
     if (!compatible) {
+        atomic_store(&g_fg_snap_eligible_ns,0);
         FG.prev_ok = FG.gen_ready = FG.warm = 0;
         FG.last_frame = FG.last_encoded_frame = -2;
         atomic_store(&g_fg_fallback, 101);
@@ -427,6 +431,8 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         return;
     }
     if (orr->xoffset || orr->yoffset || ow != out.width || oh != out.height || cw != color.width || ch != color.height) {
+        atomic_store(&g_fg_snap_eligible_ns,0);
+        FG.prev_ok = FG.warm = 0;
         static int once; if (!once++) MLOG("[RED] frame generation: the upscale is not whole textures (%lux%lu of %lux%lu into %lux%lu of %lux%lu); frames are shown as the game draws them",
                                            (unsigned long)cw, (unsigned long)ch, (unsigned long)color.width, (unsigned long)color.height, (unsigned long)ow, (unsigned long)oh, (unsigned long)out.width, (unsigned long)out.height);
         return; }
@@ -620,6 +626,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
     }
     if (cold == DM_FG_COLD_CAPTURE) atomic_fetch_add(&g_fg_cold[cold],1);
     memcpy(FG.previous_vp, vp, sizeof vp);
+    const uint64_t previous_capture = FG.capture_ns, previous_epoch = FG.capture_epoch;
     FG.capture_ns = now; FG.capture_epoch = epoch;
     MTLOrigin o0 = MTLOriginMake(0, 0, 0);
     id<MTL4ComputeCommandEncoder> b = blit();
@@ -667,6 +674,9 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         [en setRenderPipelineState:FG.mv_pso]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
         id<MTL4FXFrameInterpolator> fi = FG.fi; id<MTLTexture> c1 = FG.c[cur], c0 = FG.c[prev], d1 = FG.d[cur], mv = FG.mv, gen = FG.gen, gup = FG.gen_up;
         int reset = FG.warm == 0 || dm_fg_history_reset((uint64_t)f,(uint64_t)FG.last_frame,(uint64_t)FG.last_encoded_frame,FG.prev_ok);
+        // MetalFX expects elapsed source time in seconds. Capture by value
+        // before encoding, independent of retries and display scheduling.
+        float delta = dm_fg_source_delta(previous_capture,now,previous_epoch,epoch,reset);
         float nearp = FG.cam[56], farp = FG.cam[57], fov = vertical * 57.29578f, aspect = cameraAspect;
         int scale_output = !keep_history && (g_fg_upto == 4 || (g_fg_upto >= 5 && FG.warm >= 2));
         id<MTL4CounterHeap> marks = scale_output && !asc_mid_pso ? fg_phase_begin((uint64_t)f,next,now) : nil;
@@ -699,7 +709,7 @@ static void fg_frame(id<MTL4FXSpatialScaler> sc, id<MTLTexture> color, id<MTLTex
         } else rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
             fi.colorTexture = c1; fi.prevColorTexture = c0; fi.depthTexture = d1; fi.motionTexture = mv; fi.outputTexture = gen;
             if (reset) atomic_fetch_add(&FG.resets,1);
-            fi.motionVectorScaleX = 1; fi.motionVectorScaleY = 1; fi.jitterOffsetX = 0; fi.jitterOffsetY = 0; fi.deltaTime = 1.0f / 30;
+            fi.motionVectorScaleX = 1; fi.motionVectorScaleY = 1; fi.jitterOffsetX = 0; fi.jitterOffsetY = 0; fi.deltaTime = delta;
             fi.nearPlane = nearp; fi.farPlane = farp; fi.fieldOfView = fov; fi.aspectRatio = aspect; fi.depthReversed = NO; fi.shouldResetHistory = reset;
             if (marks) [cb writeTimestampIntoHeap:marks atIndex:0];
             [fi encodeToCommandBuffer:cb];
@@ -799,6 +809,9 @@ static uint64_t fg_compose(const tex_t *t, const int crop[4], int *slot) {
     cb_end(cb, nil);
     uint64_t attempt = FG.attempt;
     uint64_t cost_epoch = FG.pair.epoch;
+    // Monotonically increasing per slot. The explicit event orders texture
+    // visibility across queues. Feedback still gates slot reuse and errors.
+    if (!FG.producer[k]) FG.producer[k] = [g_dev newEvent];
     FG.win_id[k] = attempt; FG.win_deadline[k] = FG.deadline; FG.win_pair[k]=FG.pair;
     pthread_mutex_lock(&g_pq_mu);
     FG.slot[k].composition_submitted = attempt; FG.slot[k].queued = 1;
@@ -816,7 +829,10 @@ static uint64_t fg_compose(const tex_t *t, const int crop[4], int *slot) {
         pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }];
     pthread_mutex_t *commit_mu = &g_res_commit_mu;
-    pthread_mutex_lock(commit_mu); [g_q4 commit:&cb count:1 options:opts]; pthread_mutex_unlock(commit_mu);
+    pthread_mutex_lock(commit_mu);
+    [g_q4 commit:&cb count:1 options:opts];
+    if (FG.producer[k]) [g_q4 signalEvent:FG.producer[k] value:attempt];
+    pthread_mutex_unlock(commit_mu);
     *slot = k;
     #undef FG_REJECT
     return FG.win_serial[k];
@@ -916,6 +932,11 @@ static void fg_shown(int gen, double tt, double tin) {
         uint64_t draws=g_fg_draw_calls, wait=g_fg_draw_ns, max_wait=g_fg_draw_max_ns;
         pthread_mutex_unlock(&g_pq_mu);
         uint64_t early=atomic_load(&g_fg_early_requests);
+        uint64_t measured=atomic_load(&g_fg_start_delay_n);
+        MLOG("frame generation queues: %llu display, %llu game, %llu declined after commit, %.3f ms submission to GPU start over %llu samples",
+             (unsigned long long)atomic_load(&g_fg_display_queue),(unsigned long long)atomic_load(&g_fg_game_queue),
+             (unsigned long long)atomic_load(&g_fg_commit_late),measured ? atomic_load(&g_fg_start_delay_ns)/1e6/measured : 0.0,
+             (unsigned long long)measured);
         MLOG("frame generation overlap: %llu requests before completion, %llu ready on return, %.3f ms residual per early request, %.3f ms initial slack per request, %llu warm samples",
              (unsigned long long)early,(unsigned long long)atomic_load(&g_fg_ready_at_return),
              early ? atomic_load(&g_fg_residual_ns)/1e6/early : 0.0,draws ? atomic_load(&g_fg_slack_ns)/1e6/draws : 0.0,
@@ -948,9 +969,19 @@ static void fg_shown(int gen, double tt, double tin) {
 // The generated frame onto the screen, ahead of its real frame (present_main; the present thread takes the drawable itself: DM_PRESENT_LINK=0). Command allocators of its
 // own (two, in turn), as #2241 gives the picture after a generated frame one, so neither present waits for the other's GPU work
 static id<MTL4CommandAllocator> g_fg_palloc[2]; static id<MTL4CommandBuffer> g_fg_pcb[2]; static id<MTLBuffer> g_fg_puv[2]; static uint64_t g_fg_pfence[2], g_fg_pdone[2], g_fg_pseq;
+// Follow the last committed real presentation. Only the real route
+// selector may switch queues and drain the shared presentation scaler.
+static id<MTL4CommandQueue> fg_display_queue(id<MTLEvent> producer) {
+    return producer && g_pq4 && !g_pq_used_q4 ? g_pq4 : g_q4;
+}
 static int present_gen(const tex_t *t, double target, double deadline, int slot, uint64_t attempt, const int crop[4], fg_drawable_handoff *handoff) {
     if (!(target>0 && deadline>0) || CACurrentMediaTime()>=target) { fg_drawable_late(attempt,&g_fg_before_draw); return 0; }
-    id<MTLTexture> src = tex_mtl(t);
+    // fg_compose committed this texture before publishing its ticket.
+    // The queued slot pins the same texture through reader submission.
+    id<MTLTexture> src = FG.win_serial[slot]==t->serial ? FG.win[slot] : nil;
+    id<MTLEvent> producer = FG.producer[slot];
+    id<MTL4CommandQueue> q = fg_display_queue(producer);
+    if (q == g_q4 && !g_pq_used_q4) return 0; // no event, avoid an undrained switch
     if (!src || dm_focus_now() != 1 || atomic_load(&g_gpu_lost)) return 0;
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
     if (!layer || (layer.pixelFormat != MTLPixelFormatBGRA8Unorm && layer.pixelFormat != MTLPixelFormatRGBA16Float)) return 0;
@@ -959,8 +990,7 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     uint64_t seq = ++g_fg_pseq; int i = (int)(seq & 1);
     if (!g_fg_palloc[i]) { g_fg_palloc[i] = [g_dev newCommandAllocator]; g_fg_pcb[i] = [g_dev newCommandBuffer]; g_fg_puv[i] = [g_dev newBufferWithLength:sizeof(float) * PRESENT_UNIFORMS options:MTLResourceStorageModeShared];
         if (!g_fg_palloc[i] || !g_fg_pcb[i] || !g_fg_puv[i]) { g_fg_palloc[i] = nil; return 0; }
-        res_add(g_fg_puv[i]); }
-    res_commit();
+        res_add(g_fg_puv[i]); res_commit(); }
     pthread_mutex_lock(&g_pq_mu);
     BOOL busy = g_fg_pdone[i] < g_fg_pfence[i] || !fg_pending_locked(slot,attempt);
     int early = FG.slot[slot].composition_done < attempt;
@@ -1008,7 +1038,8 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     }
 
     [g_fg_palloc[i] reset];
-    [g_q4 waitForDrawable:dr];
+    if (q != g_q4) [q waitForEvent:producer value:attempt];
+    [q waitForDrawable:dr];
     id<MTL4CommandBuffer> cb = g_fg_pcb[i];
     [cb beginCommandBufferWithAllocator:g_fg_palloc[i]];
     int kind = present_encode_m4(cb, src, dr.texture, crop, g_fg_puv[i], &g_fx_present);
@@ -1017,25 +1048,43 @@ static int present_gen(const tex_t *t, double target, double deadline, int slot,
     if (!kind || atomic_load(&g_present_suspended) || atomic_load(&g_present_discard) ||
         atomic_load(&g_gpu_lost) || !front_framegen_timing_epoch(&tick,&refresh,&current_epoch) ||
         current_epoch!=epoch || CACurrentMediaTime()>=target) {
-        [g_q4 signalDrawable:dr];
+        [q signalDrawable:dr];
         if (kind) fg_drawable_late(attempt,&g_fg_encode_draw);
         return 0;
     }
+    const double ready_to_submit = CACurrentMediaTime();
     MTL4CommitOptions *o = [MTL4CommitOptions new];
     [o addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         if (!fb.error) fg_cost_note(FG_COST_PRESENTATION,epoch,attempt,fb.GPUStartTime,fb.GPUEndTime);
-        if (fb.error) { MLOG("[RED] frame generation: display command buffer error: %s", fb.error.description.UTF8String); gpu_lost_check(fb.error, "display (generated frame)"); }
+        if (!fb.error && fb.GPUStartTime >= ready_to_submit && fb.GPUStartTime-ready_to_submit < 1) {
+            atomic_fetch_add(&g_fg_start_delay_ns,(uint64_t)((fb.GPUStartTime-ready_to_submit)*1e9));
+            atomic_fetch_add(&g_fg_start_delay_n,1);
+        }
+        if (fb.error) { fg_finish(attempt,DM_FG_FAILED); MLOG("[RED] frame generation: display command buffer error: %s", fb.error.description.UTF8String); gpu_lost_check(fb.error, "display (generated frame)"); }
         pthread_mutex_lock(&g_pq_mu); if (FG.slot[slot].reader_done < attempt) FG.slot[slot].reader_done = attempt; if (seq > g_fg_pdone[i]) g_fg_pdone[i] = seq; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
     }];
     pthread_mutex_lock(&g_pq_mu); g_pq_inflight++; FG.slot[slot].reader_submitted = attempt; pthread_mutex_unlock(&g_pq_mu);
     pthread_mutex_lock(&g_res_commit_mu);
-    [g_q4 commit:&cb count:1 options:o];
+    [q commit:&cb count:1 options:o];
     pthread_mutex_unlock(&g_res_commit_mu);
-    [g_q4 signalDrawable:dr];
+    [q signalDrawable:dr];
     g_fg_pfence[i] = seq;
     // The layer may change HDR route while a drawable is being encoded.
     // The reader fence still belongs to the submitted GPU work on this exit.
-    if (dr.texture.pixelFormat != layer.pixelFormat) return 0;
+    atomic_fetch_add(q == g_q4 ? &g_fg_game_queue : &g_fg_display_queue,1);
+    // Residency serialization and the driver can exhaust the final slack.
+    // Keep every submitted reader fence even if the pair must be abandoned.
+    int valid = front_framegen_timing_epoch(&tick,&refresh,&current_epoch);
+    c = (dm_fg_cadence){current_epoch,tick>0?(uint64_t)(tick*1e9):0,refresh>0?(uint64_t)(refresh*1e9):0};
+    size = layer.drawableSize;
+    if (!valid || dm_focus_now()!=1 || atomic_load(&g_present_suspended) || atomic_load(&g_present_discard) ||
+        atomic_load(&g_gpu_lost) || dr.layer!=layer || dr.texture.pixelFormat!=layer.pixelFormat ||
+        dr.texture.width!=size.width || dr.texture.height!=size.height ||
+        atomic_load(&g_fg_attempts[attempt%128])!=(attempt<<8) ||
+        !dm_fg_pair_valid(&FG.win_pair[slot],&c,(uint64_t)(CACurrentMediaTime()*1e9),500000)) {
+        fg_drawable_late(attempt,&g_fg_commit_late);
+        return 0;
+    }
     atomic_fetch_add(&g_fg_accepted, 1);
     [dr addPresentedHandler:^(id<MTLDrawable> d) {
         if (d.presentedTime > 0) {

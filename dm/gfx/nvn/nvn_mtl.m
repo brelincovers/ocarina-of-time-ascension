@@ -6119,14 +6119,14 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
         if ([g_ev waitUntilSignaledValue:fence timeoutMS:ms]) post_early(fence);
         int ok = g_done >= fence;
         if (ok || timeout_ns < 1000000ull) {
-            if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); }
+            if (ws_on()) { ws_put(site, w0, 1); if (ok && site == WS_SYNC_NEWEST && ms != 0) ws_wake(fence); }
             return ok;
         }
         // The event and feedback waits share a finite budget; a timeout must not buy another full wait.
         if (timeout_ns != UINT64_MAX) {
             uint64_t used = ws_t0() - w0;
             if (used >= timeout_ns) {
-                if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); }
+                if (ws_on()) ws_put(site, w0, 1);
                 return 0;
             }
             timeout_ns -= used;
@@ -6153,7 +6153,7 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
     }
     int ok = g_done >= fence;
     pthread_mutex_unlock(&g_mu);
-    if (ws_on()) { ws_put(site, w0, 1); if (site == WS_SYNC_NEWEST || site == WS_SYNC || site == WS_ACQ) ws_wake(fence); }
+    if (ws_on()) { ws_put(site, w0, 1); if (ok && site == WS_SYNC_NEWEST && timeout_ns != 0) ws_wake(fence); }
     return ok;
 }
 // The game's SyncWait (hle_nvn.c), with what it waits for in the wait ledger
@@ -11656,7 +11656,7 @@ static int g_nbcrt; static void bcrt_flush(void);   // shadows of block-compress
 // that command buffer holds a store into the texture's storage, the texture keeps its host texture, and is uploaded at its next use if the CPU wrote it (gsb_held). The hold is on the
 // bytes, not on the texture object: serials over the same storage and description share one NvPkg, and other descriptions over the same bytes (an sRGB twin, a view of an array) have
 // packages of their own; an upload through any of them in the batch would read the storage before the store and keep that, as the page tracking does not see the store come in after.
-static struct { tex_t t; void *tex; unsigned level, slice, n; int att; } g_rtm[8]; static int g_nrtm;   // n: the layers the pass draws from slice on; att: the colour slot
+static struct { tex_t t; void *tex; unsigned level, slice, n; int att; } g_rtm[8]; static int g_nrtm;   // n counts layers starting at slice, att identifies the colour slot
 static int tex_storage_dst(const tex_t *t);
 static int mtl_fmt_depth(MTLPixelFormat f); static size_t mtl_pf_block_bytes(MTLPixelFormat pf); static int mtl_fmt_block(MTLPixelFormat f);
 static id<MTL4ComputeCommandEncoder> dispatch_enc(void); static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt);
@@ -11817,12 +11817,14 @@ static void rt_mirror_add(const tex_t *t, id<MTLTexture> mt, NSUInteger level, N
     if (g_nrtm == (int)(sizeof g_rtm / sizeof g_rtm[0])) { RED_ONCE(131, "more than %d render targets in storage the CPU can read in one pass: the rest are not stored into it", g_nrtm); return; }
     g_rtm[g_nrtm++] = (typeof(g_rtm[0])){*t, (void *)CFBridgingRetain(mt), (unsigned)level, (unsigned)slice, 1, att};
 }
-// Once the pass's layers are known: a layered or slice-merged pass (renderTargetArrayLength) draws into that many layers of each attachment from its attached slice on, all stored
+// Keep the wider of the standalone clear and the pass's layered or slice-merged write from the attached slice.
 static int bcrt_is(id<MTLTexture> t);
 static void rt_mirror_layers(MTL4RenderPassDescriptor *pd) {
     for (int i = 0; i < g_nrtm; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[g_rtm[i].att];
         if (bcrt_is(c.texture)) continue;   // a bcrt shadow is always 1 slice/plane; keep the real target's slice/depthPlane from rp_begin_ex_
-        g_rtm[i].slice = (unsigned)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_rtm[i].n = pd.renderTargetArrayLength > 1 ? (unsigned)pd.renderTargetArrayLength : 1; }
+        g_rtm[i].slice = (unsigned)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice);
+        g_rtm[i].n = MAX(g_rtm[i].n, (unsigned)pd.renderTargetArrayLength);
+    }
 }
 // Deferred render-target storage mirrors within the current command buffer: consecutive passes into CPU-visible render targets coalesce repeated writes to the same subresource and
 // share a single compute/copy encoder when drained (at segment/submission end or before any reader/alias of their backing memory), instead of opening and closing a compute encoder after
@@ -12466,21 +12468,27 @@ static void *rp_begin_ex_(int clear_only) {
             PD("C %llu %s%lu cleared in a pass of its own (%lux%lu, %lu layers; the pass covers %lux%lu)", g_stat_pass + 1, ds ? "d" : "c", (unsigned long)i, (unsigned long)mip_extent(a.texture.width, a.level),
                (unsigned long)mip_extent(a.texture.height, a.level), (unsigned long)nl, (unsigned long)pw, (unsigned long)ph);
             if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-            enc_r_end(enc_r_begin(cp));
+            id<MTL4RenderCommandEncoder> clear_enc = enc_r_begin(cp);
+            enc_r_end(clear_enc);
             fam_mark_valid(a.texture);
             if (ds) fb_pool_note_depth_write(a.texture);
+            else if (clear_enc && g_nrtm && nl > 1) {
+                for (int k = 0; k < g_nrtm; k++)
+                    if (g_rtm[k].att == (int)i) { g_rtm[k].n = MAX(g_rtm[k].n, (unsigned)nl); break; }
+            }
         }
     }
     // When a clear-only pass (lc_land / rp_flush) cleared every attachment in standalone oversized/multi-layer
     // passes above, skip opening a redundant empty Load+Store pass over those already-cleared attachments.
-    if (clear_only == 1 && !g_nrtm) {
+    if (clear_only == 1) {
         int left = (pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionClear)
                 || (pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionClear);
         for (int i = 0; i < R.rt.n && i < 8 && !left; i++)
             left = pd.colorAttachments[i].texture && pd.colorAttachments[i].loadAction == MTLLoadActionClear;
         if (!left) {
             memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
-            if (g_nbcrt) bcrt_flush();
+            if (g_nbcrt) { bcrt_flush(); if (g_blit && !g_nbcp) { enc_b_end(g_blit); g_blit = nil; } }
+            if (g_nrtm) rt_mirror_defer();
             if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }
             if (g_nua_pend) { g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar; ua_flush(1); }
             return NULL;
@@ -22807,9 +22815,11 @@ static void mesh_priority_save(NSString *path) {
         MLOG("mesh priority: could not save optional local hints");
 }
 
-// The user manifest is append-only. Retain common startup rows and mix
-// in one recent discovery per three ordinary mesh candidates. The time
-// limit can expire well before row 64. Exact measured stalls always lead.
+// The user manifest is append-only. Keep the original 64-entry selection
+// order even when more mesh lookups fit. Recent discoveries still get one
+// in three slots and exact measured stalls always lead. Only the serial,
+// archive-only mesh pass may use additional attempts under the same limits.
+enum { WARM_USER_PREFIX = 64, WARM_USER_MESH_MAX = 144 };
 // Keep only byte ranges into raw. warm_parse_datas validates and deduplicates
 // the resulting rows by normalized state AND task shader before any lookup.
 static NSData *warm_user_rows(NSData *raw, NSArray<NSString *> *priority, unsigned limit, int render, int recent) {
@@ -22820,9 +22830,10 @@ static NSData *warm_user_rows(NSData *raw, NSArray<NSString *> *priority, unsign
     }
     if (!raw.length || !limit) return selected;
     const char *start = raw.bytes, *p = start, *end = p + raw.length;
-    NSRange head[4 * 64], tail[MESH_PRIORITY_MAX];
+    NSRange head[4 * WARM_USER_PREFIX], tail[MESH_PRIORITY_MAX];
     unsigned rows = 0, total = 0;
-    unsigned cap = 4 * MIN(limit, 64u);
+    unsigned prefix = MIN(limit, (unsigned)WARM_USER_PREFIX);
+    unsigned cap = 4 * prefix;
     while (p < end) {
         const char *e = memchr(p, '\n', end - p);
         size_t n = (size_t)((e ?: end) - p);
@@ -22839,7 +22850,7 @@ static NSData *warm_user_rows(NSData *raw, NSArray<NSString *> *priority, unsign
     for (unsigned i = 0; i < rows && i < last; i++) {
         [selected appendBytes:start + head[i].location length:head[i].length];
         [selected appendBytes:"\n" length:1];
-        if (recent && total > limit && i % 2 && used < MESH_PRIORITY_MAX && i + 1 < last) {
+        if (recent && total > prefix && i % 2 && used < MESH_PRIORITY_MAX && i + 1 < last) {
             NSRange row = tail[--last % MESH_PRIORITY_MAX];
             [selected appendBytes:start + row.location length:row.length];
             [selected appendBytes:"\n" length:1];
@@ -22900,7 +22911,8 @@ static void warm_user_fill(warm_user_pass *p, NSArray<WarmTask *> *tasks, int (*
 static NSArray<WarmTask *> *warm_user_begin(warm_user_pass *p, NSString *path, unsigned limit, int (*sample)(void), int render) {
     if (!limit || !path.length || g_pre_tool || !g_comp4 || atomic_load(&g_mp_cur) ||
         atomic_load(&g_warm_stop) || atomic_load(&g_warm_budget_stop) || !atomic_load(&g_warm_compile_only)) return nil;
-    limit = MIN(limit, 64u);
+    unsigned maximum = render ? WARM_USER_PREFIX : WARM_USER_MESH_MAX;
+    limit = MIN(limit, maximum);
     p->start = bp_now(); p->avail = warm_avail_bytes(); p->pressure = warm_mp_count(1);
     if (p->avail <= (1ull << 30) || sample() > 1) {
         MLOG("pipeline prepare: skipping optional %s preload under memory pressure or limited headroom", render ? "render" : "mesh");
@@ -22953,7 +22965,8 @@ static unsigned warm_user_limit(const char *name) {
     const char *value = getenv(name);
     if (!value || !*value) return 0;
     char *end = NULL; long n = strtol(value, &end, 10);
-    return end && !*end && n > 0 && n <= 64 ? (unsigned)n : 0;
+    long maximum = !strcmp(name, "DM_PSO_USER_MESH") ? WARM_USER_MESH_MAX : WARM_USER_PREFIX;
+    return end && !*end && n > 0 && n <= maximum ? (unsigned)n : 0;
 }
 
 static void warm_finish(void) {

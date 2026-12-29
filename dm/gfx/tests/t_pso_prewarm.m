@@ -78,6 +78,8 @@ static NSString *slurp(NSString *p) { return [NSString stringWithContentsOfFile:
 
 static int mesh_normal(void) { return 1; }
 static int mesh_warning(void) { return 2; }
+static unsigned mesh_samples;
+static int mesh_pressure_after_parse(void) { return ++mesh_samples == 1 ? 1 : 2; }
 static uint64_t mesh_low_room(void) { return 1ull << 30; }
 static uint64_t mesh_room(void) { return 2ull << 30; }
 
@@ -182,6 +184,32 @@ static int open_mesh_run(NSString *list) {
            isEqualToData:[@"M\ta\nM\tb\nM\tc\nM\td\nM\te\nM\tf\n" dataUsingEncoding:NSUTF8StringEncoding]]);
     EXPECT("render rows stay separate", 1, [warm_user_rows(ordered, nil, 4, 1, 0)
            isEqualToData:[@"R\tx\n" dataUsingEncoding:NSUTF8StringEncoding]]);
+    // The known manifest fits the extended limit, but may hit a time or
+    // pressure guard at any row. Its original head and recent mix must survive.
+    NSMutableString *history = [NSMutableString string];
+    for (int i = 0; i < 117; ++i) [history appendFormat:@"M\t%d\n", i];
+    NSData *raw = [history dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *prefix = warm_user_rows(raw, nil, 64, 0, 1);
+    EXPECT("larger allowance preserves recent order within the original prefix", 1,
+           [warm_user_rows(raw, nil, 144, 0, 1) isEqualToData:prefix]);
+    // Exercise the actual task cap independently of environment parsing.
+    // Stop on the first pressure check after parsing, before any lookup.
+    NSString *extra = [missing stringByAppendingString:@".extra"];
+    NSMutableString *rows = [NSMutableString string];
+    pso_key variant = mk; variant.cfmt[1] = MTLPixelFormatRGBA8Unorm;
+    for (unsigned i = 0; i < 145; ++i) {
+        variant.chmask = i;
+        pso_skey_from(&variant, ms, fs, 0, NULL, &alt); pso_skey_hex(&alt, hex);
+        [rows appendFormat:@"M\twarm-ts\t%s\n", hex];
+    }
+    put(extra, rows);
+    warm_user_pass ext = {0};
+    mesh_samples = 0;
+    NSArray<WarmTask *> *additional = warm_user_begin(&ext, extra, 145, mesh_pressure_after_parse, 0);
+    EXPECT("distinct parsed mesh tasks", 145, additional.count);
+    EXPECT("mesh attempts bounded even for an oversized direct request", 144, ext.cap);
+    EXPECT("pressure still blocks the larger mesh pass", 1, ext.blocked && !ext.tried && !g_warm_items.count);
+    [NSFileManager.defaultManager removeItemAtPath:extra error:nil];
     NSMutableString *many = [NSMutableString string];
     for (int i = 0; i < 301; ++i) [many appendFormat:@"M\t%d\n", i];
     NSString *mixed = [[NSString alloc] initWithData:warm_user_rows([many dataUsingEncoding:NSUTF8StringEncoding], nil, 64, 0, 1) encoding:NSUTF8StringEncoding];
@@ -283,6 +311,16 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     if (argc >= 3 && !strcmp(argv[1], "--open")) { mtl_init(); shmap_load(); return open_run(@(argv[2])); }
     if (argc >= 3 && !strcmp(argv[1], "--open-mesh")) { mtl_init(); shmap_load(); return open_mesh_run(@(argv[2])); }
+    const char *mesh_var = "DM_PSO_USER_MESH", *render_var = "DM_PSO_USER_RENDER";
+    setenv(mesh_var, "0", 1); EXPECT("zero disables mesh preload", 0, warm_user_limit(mesh_var));
+    setenv(mesh_var, "64", 1); EXPECT("old mesh limit", 64, warm_user_limit(mesh_var));
+    setenv(mesh_var, "65", 1); EXPECT("first extra mesh entry", 65, warm_user_limit(mesh_var));
+    setenv(mesh_var, "144", 1); EXPECT("maximum mesh limit", 144, warm_user_limit(mesh_var));
+    setenv(mesh_var, "145", 1); EXPECT("oversized mesh limit disabled", 0, warm_user_limit(mesh_var));
+    setenv(mesh_var, "144x", 1); EXPECT("malformed mesh limit disabled", 0, warm_user_limit(mesh_var));
+    setenv(render_var, "64", 1); EXPECT("render limit unchanged", 64, warm_user_limit(render_var));
+    setenv(render_var, "65", 1); EXPECT("no extra render work", 0, warm_user_limit(render_var));
+    unsetenv(mesh_var); unsetenv(render_var);
     const uint64_t ms = 1000000ull;
     EXPECT("no extra time without learned hits", 0, warm_mesh_spare(2030*ms, 85*ms, 0));
     EXPECT("learned time is a hard credit ceiling", 50*ms, warm_mesh_spare(2030*ms, 85*ms, 50*ms));
