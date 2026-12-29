@@ -232,7 +232,7 @@ static void texture_zero(const NVNtexturePool tp[2], const NVNsamplerPool sp[2],
         S.tex[5][0] = tex_h[i]; word[0] = ubo_h[i];
         mtl_sub_begin(); encode_args(nil, sh, 5, 0);
         id<MTL4ComputeCommandEncoder> en = dispatch_enc(); enc_c_pso(en, pipeline);
-        CHECK(encode_args((id<MTLCommandEncoder>)en, sh, 5, 0), "texture slot 0 binding encodes");
+        CHECK(encode_args(en, sh, 5, 0), "texture slot 0 binding encodes");
         enc_c_args(en, out.gpuAddress + 16 * i, 1); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1));
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "texture slot 0 dispatch completes");
     }
@@ -315,7 +315,7 @@ static void sampler_lifetime(const NVNsamplerPool *sp) {
         os_unfair_lock_unlock(&g_rmu);
         id<MTL4ComputeCommandEncoder> en = dispatch_enc();
         enc_c_pso(en, pipe);
-        CHECK(encode_args((id<MTLCommandEncoder>)en, sh, 5, 0), "first sampler argument encodes");
+        CHECK(encode_args(en, sh, 5, 0), "first sampler argument encodes");
         uint64_t *arg0 = (uint64_t *)(void *)((uint8_t *)sh->ab_buf.contents + sh->ab_off);
         arg0[1] = tex.gpuResourceID._impl; arg0[2] = out.gpuAddress;
         enc_c_args(en, idx_buf.gpuAddress, 1);
@@ -336,7 +336,7 @@ static void sampler_lifetime(const NVNsamplerPool *sp) {
     @autoreleasepool {
         id<MTL4ComputeCommandEncoder> en = dispatch_enc();
         enc_c_pso(en, pipe);
-        CHECK(encode_args((id<MTLCommandEncoder>)en, sh, 5, 0), "second sampler argument encodes with replacement");
+        CHECK(encode_args(en, sh, 5, 0), "second sampler argument encodes with replacement");
         uint64_t *arg1 = (uint64_t *)(void *)((uint8_t *)sh->ab_buf.contents + sh->ab_off);
         arg1[1] = tex.gpuResourceID._impl; arg1[2] = out.gpuAddress;
         enc_c_args(en, idx_buf.gpuAddress + 256, 1);
@@ -435,7 +435,15 @@ static void full_size_pool(const tex_t *texture) {
 
     h_nvnTexturePoolFinalize(&tp);
     CHECK(!g_treg[256].ok && !g_treg[(1 << 20) - 1].ok, "finalizing a full-size pool clears its registrations including 0xfffff");
+    // Model a late read of empty slot 257 from the old pool before its range is reused.
+    const int d3 = (int)MTLTextureType3D;
+    os_unfair_lock_lock(&g_rmu);
+    g_seen_done[257 >> 5] |= 1u << (257 & 31);
+    g_seen_typed[seen_sec(d3)][257 >> 5] |= 1u << (257 & 31);
+    os_unfair_lock_unlock(&g_rmu);
     CHECK(h_nvnTexturePoolInitialize(&tp, NULL, 0, 1 << 20) && nvn_dpool_base(&tp, 1) == 0, "a finalized full-size pool range can be reused");
+    h_nvnTexturePoolRegisterTexture(&tp, 257, (const NVNtexture *)texture, NULL);
+    CHECK(g_treg[257].ok && !pool_seen(257) && !pool_seen_t(257, d3), "a new pool registering an old pool's marked empty slot does not inherit its read marks");
     h_nvnTexturePoolFinalize(&tp);
 
     // Invalid-size refusal path.
@@ -526,7 +534,7 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin();
     for (int i = 0; i < 2; i++) { pt.pool = (dpool_t *)&tp[i]; state_op(OP_SET_TEX_POOL, &pt);
         image_prepare(program, 0x20); encode_args(nil, sh, 5, 0);
-        id<MTL4ComputeCommandEncoder> en = dispatch_enc(); enc_c_pso(en, pipeline); CHECK(encode_args((id<MTLCommandEncoder>)en, sh, 5, 0), "production image binding encodes");
+        id<MTL4ComputeCommandEncoder> en = dispatch_enc(); enc_c_pso(en, pipeline); CHECK(encode_args(en, sh, 5, 0), "production image binding encodes");
         enc_c_args(en, values.gpuAddress + 4 * i, 1); enc_c_dispatch(en, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); }
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "image dispatches complete");
     unsigned a = pixel(&tex[0]), b = pixel(&tex[1]);

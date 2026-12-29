@@ -226,7 +226,7 @@ static double g_link_hold_until; static uint64_t g_link_hold_tick, g_link_held; 
 static int g_pq_inflight;   // Under g_pq_mu: number of presents committed to the GPU whose completion callback has not arrived yet
 static int g_classic_busy;  // Under g_pq_mu: present_main has taken a frame and has not finished handing it off (nextDrawable throws while the link owns the layer)
 static _Atomic int g_link_presenting;   // Display-link callbacks that have taken a frame but have not finished handing it off (mutated under g_pq_mu)
-static _Atomic int g_present_suspended;
+static _Atomic int g_present_suspended, g_present_discard;
 static NSMutableArray *g_ext_retire;   // Under g_pq_mu: released external textures (mtl_ext_tex_release) waiting for the presents in flight; retired when g_pq_inflight reaches 0
 static void ext_retire(NSArray *textures);
 #define EXT_SERIAL (1ull << 62)   // mtl_ext_tex's serials: external producers' textures, which the present path owns (never pinned, never on the deferred-release queue)
@@ -15117,8 +15117,9 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
         // one under the read budget (POOL_REQ_BYTES). Cleared on every change, it left a streamed replacement to the walk's room (pool_room), which is 0 once pool_budget() is spent:
         // Ocarina of Time allocates 15-18 GB against a 909 MB budget on a 24 GB Mac, and when its streaming replaced the 17 textures of the castle town wall's material set (3-7 MB each,
         // each step registered twice, 4-5 frames apart), each registration's first read found the dummy, and the wall, the rocks and the trees drew black for one frame, twice (PR #2022).
-        // A render target no pass has written stays the dummy all the same (pool_unwritten_target). A texture streamed into an ID no shader has read yet holds its stand-in until its first read (pool_stand, issue #1969)
-        reg_bump(id_, 0); if (!t) pool_seen_clear(id_); else if (rr->ok && tex_reg_target(rr) != tex_reg_target_of(t, v)) pool_seen_retype(id_);
+        // A render target no pass has written stays the dummy all the same (pool_unwritten_target). A texture streamed into an ID no shader has read yet holds its stand-in until its first read (pool_stand, issue #1969).
+        // An empty slot (!rr->ok) has no live texture whose read history should carry over (e.g. a shader read of an unregistered slot, a finalized pool's range reused by another pool, or a late GPU mark after a move), so first registration starts clean.
+        reg_bump(id_, 0); if (!t || !rr->ok) pool_seen_clear(id_); else if (tex_reg_target(rr) != tex_reg_target_of(t, v)) pool_seen_retype(id_);
         treg_unlink(id_); treg_drop_views(rr); treg_drop_stand(rr);
         rr->tt1 = 0; rr->reg_frame = atomic_load(&g_cur_frame);
         if (rr->ok) { bcp_idx(id_, &rr->t, 0); ua_reg_idx(id_, &rr->t, 0); imshape_treg_idx(id_, &rr->t, 0); }
@@ -40606,7 +40607,6 @@ static void *present_main(void *arg) {
 }
 uint32_t mtl_present_qos(void) { return atomic_load(&g_present_qos); }
 static void present_start(void) { pthread_t th; if (pthread_create(&th, NULL, present_main, NULL)) MDIE("cannot start the present thread"); pthread_detach(th); }
-static _Atomic int g_present_discard;
 void mtl_link_pause(int on);
 // The short period when the front end goes to the background and waits for the game to save: presents are dropped directly (the display link does not call back in the background, enqueueing would block the game thread; nobody sees the picture anyway).
 // When turned on, also clear the frames already queued: the system first stops the display-link callback and only afterwards notifies about going to the background, and in that gap the game has already filled the swapchain and is stuck at "before acquiring the next texture, wait for its previous present to be processed"
@@ -40962,7 +40962,7 @@ int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns) {
     uint64_t start = now_ns();
     uint64_t deadline = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
     pthread_mutex_lock(&g_pq_mu); int blocked = !snap_slot_free(ticket); pthread_mutex_unlock(&g_pq_mu);
-    if (ticket) {
+    if (ticket && blocked) {
         if (!present_wait_timeout(ticket, timeout_ns, fg_on())) {
             if (ws_on()) ws_put(WS_SNAP, w0, blocked);
             if (waited_ns) *waited_ns = ws_t0() - w0;
@@ -40994,7 +40994,7 @@ int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns) {
         }
     }
     if (ws_on()) ws_put(WS_SNAP, w0, blocked);
-    if (waited_ns) *waited_ns = ws_t0() - w0;
+    if (blocked && waited_ns) *waited_ns = ws_t0() - w0;
     return 1;
 }
 uint64_t mtl_snap_acquire_wait(void) {
@@ -41213,8 +41213,8 @@ void mtl_present_progress(uint64_t *queued, uint64_t *done) { pthread_mutex_lock
 // The acquire now also waits until at most DM_PRESENT_DEPTH (default 1) presents queued are not yet on screen or dropped, as the presented handlers report. 0 is the
 // Switch's double buffering; a larger depth trades latency for slack. The wait gives up after two periods and then stays off until the handlers report again (a covered
 // window, a screen asleep or a headless run report rarely or never). DM_PRESENT_SCREEN=0 turns it off (ab with DM_AB). The display link has its own pacing and is left alone
-// (it drains frames standing in its queue instead, nvn_link_drain.h), and so are present snapshots, which run the game a frame ahead of the screen on purpose and are paced by
-// their ring (mtl_snap_acquire_wait). The time waited is the frame's pacing for the frame step (hle_nvn.c g_screen_at): a frame it lengthens is one the screen showed late
+// (it drains frames standing in its queue instead, nvn_link_drain.h). Most snapshots pace with their ring alone. The time waited is the frame's pacing for the frame step
+// (hle_nvn.c g_screen_at): a frame it lengthens is one the screen showed late
 static int g_sdw_mode = -1, g_sdw_silent;
 static uint64_t g_sdw_silent_seen;   // g_sdw_silent: the wait gave up while the newest present seen was g_sdw_silent_seen (0 when the screen has reported none yet)
 static void present_screen_init(void) {
@@ -41223,9 +41223,28 @@ static void present_screen_init(void) {
     g_sdw_mode = sw_mode("DM_PRESENT_SCREEN", 1);
     MLOG("present: without the display link the acquire waits until at most %d present(s) queued are not yet on screen (DM_PRESENT_DEPTH; DM_PRESENT_SCREEN %s)", g_sdw_depth, g_sdw_mode == 1 ? "on" : g_sdw_mode ? "ab" : "off");
 }
+// Snapshot completion frees a GPU reader, but says nothing about how many
+// native pictures are still waiting in the layer. Keep one real frame of
+// lead for external 30/60 interpolation. The rendering thread publishes a
+// fresh route observation in host seconds converted to ns. No display lock
+// or layer access on the guest acquire thread. Generated frames never
+// advance g_seen_frame and the snapshot ring still guards texture reuse.
+static int screen_tracks_snapshot(int fullscreen, int builtin, uint64_t observed, uint64_t now) {
+    return fullscreen && !builtin && observed && observed <= now && now - observed < 100000000 &&
+           !g_dm_present_link && atomic_load(&g_asc_fg_mode) > 0 && mtl_present_cap_fps() == 30 &&
+           g_sdw_depth == 1 && !atomic_load(&g_present_suspended) && dm_focus_now() == 1;
+}
+static int screen_wait_enabled(void) {
+    if (!sw_on(g_sdw_mode) || link_on() || atomic_load(&g_covered) || front_window_covered() ||
+        g_classic || atomic_load(&g_present_discard)) return 0;
+    if (!mtl_snap_on()) return 1;
+    uint64_t observed = atomic_load(&g_fg_snap_eligible_ns);
+    return observed && screen_tracks_snapshot(front_fullscreen(), front_screen_builtin(), observed,
+                                              (uint64_t)(CACurrentMediaTime() * 1e9));
+}
 int mtl_present_screen_ready(void) {
     present_screen_init();
-    if (!sw_on(g_sdw_mode) || link_on() || link_screen_slow(mtl_fps_target()) || atomic_load(&g_covered) || front_window_covered() || g_classic || mtl_snap_on() || atomic_load(&g_present_discard)) return 1;
+    if (!screen_wait_enabled() || link_screen_slow(mtl_fps_target())) return 1;
     pthread_mutex_lock(&g_pq_mu);
     if (g_sdw_silent && atomic_load(&g_pres_seen) == g_sdw_silent_seen) { pthread_mutex_unlock(&g_pq_mu); return 1; }
     uint64_t rf = atomic_load(&g_rec_frame), want, have;
@@ -41237,7 +41256,7 @@ int mtl_present_screen_ready(void) {
 int mtl_present_screen_wait_timeout(double period, uint64_t timeout_ns, uint64_t *waited_ns) {
     if (waited_ns) *waited_ns = 0;
     present_screen_init();
-    if (!sw_on(g_sdw_mode) || link_on() || period_screen_slow(period) || atomic_load(&g_covered) || front_window_covered() || g_classic || mtl_snap_on() || atomic_load(&g_present_discard)) return 1;
+    if (!screen_wait_enabled() || period_screen_slow(period)) return 1;
     if (!(period > 0)) period = 1.0 / 60;
     uint64_t t0 = now_ns(); int waited = 0, to = 0, ok = 1;
     pthread_mutex_lock(&g_pq_mu);

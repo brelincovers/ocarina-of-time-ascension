@@ -272,6 +272,9 @@ int main(int argc, char **argv) {
         setenv("DM_PSO_MESH_PRIORITY", "1", 0);
         setenv("DM_PSO_USER_RENDER", "64", 0);
         setenv("DM_NVN_UPLOAD_COMBINED", "1", 0);
+        // The Ascension workload never moved a dispatch in 7.68M lookaheads.
+        // Preserve recorded compute order and allow explicit profiling overrides.
+        setenv("DM_NVN_CS_HOIST", "0", 0);
     }
     const char *fg = getenv("DM_FRAMEGEN"), *up = getenv("DM_UPSCALER");
     const char *aspect = getenv("DM_SCREEN_ASPECT"), *fps = getenv("DM_FPS_TARGET");

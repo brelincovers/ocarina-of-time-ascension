@@ -15,6 +15,77 @@ static uint8_t *mem;
 static NvShader *shader;
 static uint64_t running;
 
+// Synthetic feedback runs before mtl_init. No present or GPU worker owns
+// the slot here. A wake alone is not evidence of completion.
+enum { FEEDBACK_SLOT = 1, FEEDBACK_ID = 139 };
+static void *composition_feedback(void *arg) {
+    usleep(3000);
+    pthread_mutex_lock(&g_pq_mu);
+    pthread_cond_broadcast(&g_pq_cv); // unrelated submission
+    pthread_mutex_unlock(&g_pq_mu);
+    usleep(3000);
+    pthread_mutex_lock(&g_pq_mu);
+    if (arg) dm_fg_finish_once(&g_fg_attempts[FEEDBACK_ID % 128], FEEDBACK_ID, DM_FG_FAILED);
+    FG.slot[FEEDBACK_SLOT].composition_done = FEEDBACK_ID;
+    pthread_cond_broadcast(&g_pq_cv);
+    pthread_mutex_unlock(&g_pq_mu);
+    return NULL;
+}
+static void check_composition_wait(void) {
+    const uint64_t id = FEEDBACK_ID;
+    dm_fg_slot *slot = &FG.slot[FEEDBACK_SLOT], prior = *slot;
+    _Atomic uint64_t *token = &g_fg_attempts[id % 128];
+    uint64_t saved = atomic_exchange(token, id << 8);
+    int lost = atomic_exchange(&g_gpu_lost, 0);
+    int suspended = atomic_exchange(&g_present_suspended, 0);
+    int discarded = atomic_exchange(&g_present_discard, 0);
+    *slot = (dm_fg_slot){.queued=1, .composition_submitted=id, .composition_done=id};
+    double limit = CACurrentMediaTime() + 0.5;
+    CHECK(fg_wait_composition(FEEDBACK_SLOT,id,limit), "matching completed composition");
+    slot->queued = 0;
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,limit), "released composition cannot be read");
+    slot->queued = 1;
+    slot->composition_submitted++;
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,limit), "reject a slot owned by another submission");
+    slot->composition_submitted = id;
+    slot->composition_done++;
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,limit), "later completion does not belong to this pair");
+    slot->composition_done = id;
+    atomic_store(token,(id+128) << 8);
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,limit), "reused attempt ring has a different owner");
+    atomic_store(token,id << 8);
+    atomic_store(&g_gpu_lost,1);
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,limit), "GPU loss rejects completed work");
+    atomic_store(&g_gpu_lost,0);
+    atomic_store(&g_present_suspended,1);
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,limit), "suspended presentation rejects completed work");
+    atomic_store(&g_present_suspended,0);
+    atomic_store(&g_present_discard,1);
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,limit), "discarded presentation rejects completed work");
+    atomic_store(&g_present_discard,0);
+    slot->composition_done = id-1;
+    double start = CACurrentMediaTime();
+    CHECK(!fg_wait_composition(FEEDBACK_SLOT,id,start+0.003), "pending composition misses deadline");
+    double elapsed = CACurrentMediaTime()-start;
+    CHECK(elapsed >= 0.002 && elapsed < 0.25 && atomic_load(token) == (id << 8),
+          "timeout is bounded and leaves terminal outcome to caller");
+    for (int error=0;error<2;error++) {
+        slot->composition_done = id-1;
+        pthread_t worker;
+        int rc = pthread_create(&worker,NULL,composition_feedback,error ? slot : NULL);
+        CHECK(rc == 0, "start asynchronous composition feedback");
+        if (rc) break;
+        int ready = fg_wait_composition(FEEDBACK_SLOT,id,CACurrentMediaTime()+0.5);
+        pthread_join(worker,NULL);
+        CHECK(ready == !error, "wake rechecks completion and terminal failure");
+    }
+    *slot = prior;
+    atomic_store(token,saved);
+    atomic_store(&g_gpu_lost,lost);
+    atomic_store(&g_present_suspended,suspended);
+    atomic_store(&g_present_discard,discarded);
+}
+
 static void check_color_rotation(void) {
     MTLTextureUsage usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:64 height:40 mipmapped:NO];
@@ -70,6 +141,7 @@ static void full_camera(float translation) {
 }
 
 int main(void) { @autoreleasepool {
+    check_composition_wait();
     uint64_t frontier = 0;
     for (int i=0;i<4;i++) gpu_tag_begin(777);
     CHECK(!mtl_gpu_completed_prefix(777,&frontier), "pending work grants no credit");

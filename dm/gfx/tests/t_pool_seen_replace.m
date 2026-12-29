@@ -87,6 +87,18 @@ int main(void) { @autoreleasepool {
     mtl_reg_tex(10,&t[0],NULL); id<MTLBuffer> reset=table();
     CHECK(!pool_seen(10),"empty then re-register does not resurrect history");
     (void)reset;
+    // A shader read mark on an empty slot (e.g. unregistered read, finalized pool reuse, or late GPU mark) must not leak into its first registration.
+    const int d3 = (int)MTLTextureType3D;
+    read_mark(40);
+    atomic_fetch_or((_Atomic uint32_t *)g_seen_buf.contents + seen_sec(d3) * POOL_SEEN_WORDS + 40 / 32, 1u << (40 % 32));
+    os_unfair_lock_lock(&g_rmu); g_seen_sub = ~0ull; pool_seen_scan(); os_unfair_lock_unlock(&g_rmu);
+    read_mark(40);   // also leave an unfolded GPU bit in g_seen_buf
+    mtl_reg_tex(40,&t[3],NULL);
+    CHECK(!pool_seen(40) && !pool_seen_t(40,MTLTextureType2D) && !pool_seen_t(40,d3), "first registration into an empty slot clears stale read and typed marks");
+    CHECK(!((((const uint32_t *)g_seen_buf.contents)[40 / 32] >> (40 % 32)) & 1) && !((((const uint32_t *)g_seen_buf.contents)[seen_sec(d3) * POOL_SEEN_WORDS + 40 / 32] >> (40 % 32)) & 1), "first registration into an empty slot clears stale GPU bitmap bits");
+    id<MTLBuffer> fresh_empty=table();
+    CHECK(entry(fresh_empty,40)==dummy(fresh_empty), "first registration into a previously marked empty slot stays unread at zero room");
+    mtl_reg_tex(40,NULL,NULL);
     mtl_reg_tex(10,NULL,NULL); mtl_reg_tex(20,NULL,NULL); mtl_reg_tex(30,NULL,NULL);
     for(int n=0;n<N;n++) if(n!=1) mtl_tex_release(&t[n]);
     mtl_pool_del(mem); mtl_drain(); munmap(mem,LEN);

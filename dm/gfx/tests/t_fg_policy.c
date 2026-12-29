@@ -436,6 +436,31 @@ static void gpu_budget(void) {
     CHECK(dm_fg_union_bound(27000000,27001000)==27000000,"rounding cannot reduce the estimate");
     dm_fg_probe p[3]={{3500000000,6810000},{3000000000,6602000},{2400000000,6912000}};
     int used=0;
+    dm_fg_probe hd[3]={{3500000000,9110000},{2900000000,9220000},{2200000000,9020000}};
+    CHECK(dm_fg_route_reserve_ns(hd,5000000000,1,11500000,&used)==10220000 && used,"HD slowest plus one ms");
+    CHECK(dm_fg_route_reserve_ns(hd,4000000000,1,11500000,&used)==9610000 && !used,"HD fresh unchanged");
+    CHECK(dm_fg_route_reserve_ns(hd,6500000001,1,11500000,&used)==11500000 && !used,"HD stale");
+    CHECK(dm_fg_route_reserve_ns(hd,5000000000,0,11500000,&used)==11500000 && !used,"HD unmatched");
+    CHECK(dm_fg_route_reserve_ns(p,5000000000,1,11500000,&used)==10000000 && used,"HD floor");
+    hd[2].ns=9800000;
+    CHECK(dm_fg_route_reserve_ns(hd,5000000000,1,11500000,&used)==11500000 && !used,"HD unstable");
+    hd[0].ns=hd[1].ns=hd[2].ns=10500000;
+    CHECK(dm_fg_route_reserve_ns(hd,5000000000,1,11500000,&used)==11500000 && !used,"HD no margin");
+    hd[2].end=0;
+    CHECK(dm_fg_route_reserve_ns(hd,5000000000,1,11500000,&used)==11500000 && !used,"HD missing sample");
+    dm_fg_admission w={.capable=1,.cadence_valid=1,.display_interval_ns=16666667,.target_period_ns=33333333,
+        .cadence_tolerance_ns=500000,.sample_total_ns=28000000,.sample_has_generation=1,.sample_is_same_generated_path=1,
+        .excluded_gpu_ns=2750000,.sample_end_ns=1999999999,.now_ns=2000000000,.max_sample_age_ns=250000000,
+        .deadline_valid=1,.deadline_ns=2033333333,.predicted_ready_ns=2030000000,.max_queued_real_frames=1};
+    CHECK(dm_fg_warm_sample(&w,1,0),"hidden sample fits");
+    CHECK(!dm_fg_warm_sample(&w,0,0) && !dm_fg_warm_sample(&w,2,0),"only second warmup");
+    CHECK(!dm_fg_warm_sample(&w,1,1250000000),"fresh sample");
+    w.queued_real_frames=1;
+    CHECK(!dm_fg_warm_sample(&w,1,0),"no sample under queue pressure");
+    w.queued_real_frames=0; w.deadline_ns=2030400000;
+    CHECK(!dm_fg_warm_sample(&w,1,0),"prefix credit cannot fund the probe");
+    w.deadline_ns=2033333333; w.sample_total_ns=31000000;
+    CHECK(!dm_fg_warm_sample(&w,1,0),"over budget");
     CHECK(dm_fg_reserve_ns(p,4000000000,8000000,&used)==7310000 && !used,"fresh cost unchanged");
     CHECK(dm_fg_reserve_ns(p,5000000000,8000000,&used)==7662000 && used,"slowest of three with extra margin");
     CHECK(dm_fg_reserve_ns(p,5000000000,11500000,&used)==11500000 && !used,"no extrapolation to 1080p");

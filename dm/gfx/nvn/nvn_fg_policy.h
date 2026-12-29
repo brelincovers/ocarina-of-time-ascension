@@ -163,12 +163,13 @@ static inline uint64_t dm_fg_union_bound(uint64_t prior, uint64_t covered) {
 // short gap between probes. Use the slowest of the last three, with extra
 // margin. The caller validates the input, output and display identity.
 typedef struct { uint64_t end, ns; } dm_fg_probe;
-static inline uint64_t dm_fg_reserve_ns(const dm_fg_probe p[3], uint64_t now,
+static inline uint64_t dm_fg_route_reserve_ns(const dm_fg_probe p[3], uint64_t now, int measured_hd,
                                         uint64_t fallback, int *bridged) {
     *bridged=0;
     if (!p || !p[0].end || p[0].end > now || !p[0].ns || p[0].ns >= 1000000000) return fallback;
     if (now-p[0].end <= 1000000000) return p[0].ns + 500000;
-    if (fallback != 8000000 || now-p[0].end > 4000000000ull) return fallback;
+    int hd = measured_hd && fallback == 11500000;
+    if ((!hd && fallback != 8000000) || now-p[0].end > (hd ? 3000000000ull : 4000000000ull)) return fallback;
     uint64_t lo=p[0].ns, hi=lo;
     for (unsigned i=1; i<3; i++) {
         if (!p[i].end || p[i].end >= p[i-1].end || p[0].end-p[i].end > 3000000000ull ||
@@ -176,9 +177,21 @@ static inline uint64_t dm_fg_reserve_ns(const dm_fg_probe p[3], uint64_t now,
         if (p[i].ns < lo) lo=p[i].ns;
         if (p[i].ns > hi) hi=p[i].ns;
     }
+    // Limited to three matching M1 Pro 1080p -> 1440p probes. Hold at
+    // least 10 ms and leave 1 ms over the slowest combined measurement.
+    if (hd) {
+        if (hi-lo > 500000 || hi+1000000 >= fallback) return fallback;
+        *bridged=1;
+        return hi < 9000000 ? 10000000 : hi+1000000;
+    }
     if (hi-lo > 500000 || hi+750000 >= fallback) return fallback;
     *bridged=1;
     return hi < 6500000 ? 7250000 : hi+750000;
+}
+
+static inline uint64_t dm_fg_reserve_ns(const dm_fg_probe p[3], uint64_t now,
+                                        uint64_t fallback, int *bridged) {
+    return dm_fg_route_reserve_ns(p,now,0,fallback,bridged);
 }
 
 // The work seen before fg_frame is a subset of the completed sample.
@@ -312,6 +325,17 @@ static inline int dm_fg_cold_stage(const dm_fg_admission *a, uint64_t frame,
         !dm_fg_remaining_ready(a->now_ns,a->now_ns,hidden.sample_total_ns+overhead,1,
                                &hidden.predicted_ready_ns)) return DM_FG_COLD_NONE;
     return dm_fg_admit(&hidden) == DM_FG_ADMIT ? stage : DM_FG_COLD_NONE;
+}
+
+// The second hidden frame can already have passed full-price admission.
+// Sample only if it can also pay for the upscale without any prefix credit.
+// Never turn a rejected frame into GPU work merely to obtain a sample.
+static inline int dm_fg_warm_sample(const dm_fg_admission *a, int warm, uint64_t last) {
+    if (!a || warm!=1 || a->queued_real_frames || !a->sample_is_same_generated_path ||
+        !a->sample_has_generation || a->excluded_gpu_ns < 1250000 ||
+        a->target_period_ns!=33333333 || dm_fg_distance(a->display_interval_ns,16666667)>500000 ||
+        (last && (a->now_ns<=last || a->now_ns-last<=1000000000)) || dm_fg_admit(a)!=DM_FG_ADMIT) return 0;
+    return a->sample_total_ns+a->excluded_gpu_ns <= a->deadline_ns-a->now_ns;
 }
 
 // A narrow miss after a measured interpolation can still afford the
